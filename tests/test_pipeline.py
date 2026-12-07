@@ -18,6 +18,7 @@ from transformers import (
     Qwen3_5ForCausalLM,
     Qwen3_5TextConfig,
     Trainer,
+    TrainerCallback,
     TrainingArguments,
 )
 from transformers.trainer_utils import get_last_checkpoint
@@ -33,8 +34,10 @@ from cyber_training import (
     collate_examples,
     encode_example,
     generation_metrics,
+    gradient_report,
     native_delta_rule_fp32,
     select_training_indices,
+    validate_gradient_report,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -166,6 +169,27 @@ class TrainingTests(unittest.TestCase):
         for invalid in (0, -1, True, 2.5):
             with self.subTest(limit=invalid), self.assertRaises(ValueError):
                 select_training_indices(examples, invalid)
+
+    def test_fp32_avoids_finite_loss_with_half_precision_gradient_overflow(self):
+        half = torch.nn.Linear(1, 1, bias=False, dtype=torch.float16)
+        with torch.no_grad():
+            half.weight.zero_()
+        # A finite zero loss can still produce an unrepresentable FP16 gradient.
+        loss = half(torch.tensor([[60000.0]], dtype=torch.float16)).float().sum().mul(2)
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        report = gradient_report(half)
+        self.assertEqual(report["nonfinite"][0]["name"], "weight")
+        with self.assertRaisesRegex(RuntimeError, "weight.*optimizer update is blocked"):
+            validate_gradient_report(report)
+        full = torch.nn.Linear(1, 1, bias=False, dtype=torch.float32)
+        with torch.no_grad():
+            full.weight.zero_()
+        full(torch.tensor([[60000.0]], dtype=torch.float32)).sum().mul(2).backward()
+        validate_gradient_report(gradient_report(full))
+        full.zero_grad(set_to_none=True)
+        with self.assertRaisesRegex(RuntimeError, "No nonzero"):
+            validate_gradient_report(gradient_report(full))
 
     def test_native_delta_recurrence_retains_fp32_math_under_fp16_autocast(self):
         from transformers.models.qwen3_5.modeling_qwen3_5 import torch_chunk_gated_delta_rule
@@ -357,6 +381,43 @@ class MetricTests(unittest.TestCase):
 
 
 class NotebookTests(unittest.TestCase):
+    def test_training_callback_blocks_nonfinite_gradients_and_writes_diagnostics(self):
+        notebook = nbformat.read(ROOT / "qwen3_5_cyber_4b_t4.ipynb", as_version=4)
+        source = next(
+            cell.source
+            for cell in notebook.cells
+            if cell.cell_type == "code" and "class FiniteGradientCallback" in cell.source
+        )
+        definition = next(
+            statement
+            for statement in ast.parse(source).body
+            if isinstance(statement, ast.ClassDef) and statement.name == "FiniteGradientCallback"
+        )
+        callback_code = compile(
+            ast.Module(body=[definition], type_ignores=[]), "<gradient-callback>", "exec"
+        )
+        with tempfile.TemporaryDirectory() as output:
+            environment = {
+                "TrainerCallback": TrainerCallback,
+                "gradient_report": gradient_report,
+                "validate_gradient_report": validate_gradient_report,
+                "RUN_DIR": Path(output),
+                "json": json,
+            }
+            exec(callback_code, environment)
+            callback = environment["FiniteGradientCallback"]()
+            model = torch.nn.Linear(1, 1, bias=False)
+            model.weight.grad = torch.tensor([[float("nan")]])
+            with self.assertRaisesRegex(RuntimeError, "optimizer update is blocked"):
+                callback.on_pre_optimizer_step(
+                    None, SimpleNamespace(global_step=3), None, model=model
+                )
+            diagnostic = json.loads((Path(output) / "failed_gradients.json").read_text())
+            self.assertEqual(diagnostic["global_step"], 3)
+            self.assertEqual(diagnostic["nonfinite"][0]["name"], "weight")
+            model.weight.grad = torch.ones_like(model.weight)
+            callback.on_pre_optimizer_step(None, SimpleNamespace(global_step=3), None, model=model)
+
     def test_local_storage_creates_directories_without_google_authorization(self):
         notebook = nbformat.read(ROOT / "qwen3_5_cyber_4b_t4.ipynb", as_version=4)
         configuration = next(

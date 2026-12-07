@@ -29,7 +29,7 @@ markdown("""
 
 [在 Colab 打开](https://colab.research.google.com/github/kinfey/qwen3.5-cyber-4b/blob/main/qwen3_5_cyber_4b_t4.ipynb)
 
-基座：`Qwen/Qwen3.5-4B`；方法：文本解码器 **NF4 4-bit QLoRA + FP16 SFT**，非全参数微调。
+基座：`Qwen/Qwen3.5-4B`；方法：文本解码器 **NF4 4-bit QLoRA + FP32 计算**，非全参数微调。
 默认输出：`qwen3.5-cyber-4b-lora` adapter；完整合并文本模型仅在高内存 CPU 上可选导出。
 这是防御型分类／证据提取模型，不是已验证的渗透测试或自主工具调用 agent。
 Notebook 初始不含任何训练输出；运行完成后才会有模型和真实指标。
@@ -73,9 +73,11 @@ markdown("""
 ## 2. 配置、T4 检查及本地目录
 
 `RUN_NAME` 不同即独立实验。针对 T4 16GB，默认 1 epoch、512 tokens、micro-batch 1、
-梯度累计 16、LoRA rank 8、学习率 1e-4；NF4 + double quant，FP16 计算。
+梯度累计 16、LoRA rank 8、学习率 1e-4；NF4 + double quant，FP32 计算。
 T4 不使用 BF16/TF32/FLA/FlashAttention；明确使用 SDPA 和 Transformers 原生 PyTorch DeltaNet，
-DeltaNet 递推保持 FP32 数学，避免外层 FP16 autocast 降低其内部数值精度。
+量化层计算、非量化参数和 adapter 使用 FP32，关闭 FP16 autocast／GradScaler，
+避免已观察到的 FP16 反向 NaN/Inf；不通过跳过梯度检查或替换 NaN 掩盖失败。
+相较旧 FP16 配置会更慢、占用更多激活显存；实际 T4 运行仍需验证。
 速度会慢于新 GPU。默认按任务轮询选取最多 2048 条训练样本，打印并记录实际任务分布。
 设 `MAX_TRAIN_EXAMPLES=None` 可训练所有保留下来的样本，但需要更多时间；请另改 `RUN_NAME`。
 验证最多 32 条，生成测试每标签最多 10 条加 8 条证据提取题；每 25 optimizer steps 保存并验证。
@@ -102,14 +104,14 @@ from packaging.version import Version
 from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
 from transformers import (
     AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig,
-    Trainer, TrainerState, TrainingArguments, set_seed,
+    Trainer, TrainerCallback, TrainerState, TrainingArguments, set_seed,
 )
 from transformers.trainer_utils import get_last_checkpoint
 
 SEED = 42
 BASE_MODEL = "Qwen/Qwen3.5-4B"
 BASE_REVISION = "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
-RUN_NAME = "qwen3.5-cyber-4b-t4-qlora-v1"
+RUN_NAME = "qwen3.5-cyber-4b-t4-qlora-fp32-v2"
 MAX_LENGTH = 512
 MAX_TRAIN_EXAMPLES = 2048
 EPOCHS = 1
@@ -250,7 +252,8 @@ run_config = {
     "archive_sha256": data_report["archive_sha256"], "seed": SEED,
     "max_length": MAX_LENGTH, "epochs": EPOCHS, "learning_rate": LEARNING_RATE,
     "lora_rank": LORA_RANK, "gradient_accumulation": GRADIENT_ACCUMULATION,
-    "quantization": "nf4-double-quant", "compute_dtype": "float16",
+    "quantization": "nf4-double-quant", "compute_dtype": "float32",
+    "training_precision": "fp32-no-autocast", "gradient_safety": "finite-before-update-v1",
     "attention_backend": "sdpa+native-pytorch-deltanet",
     "max_train_examples": MAX_TRAIN_EXAMPLES,
     "versions": versions, "max_validation_examples": MAX_VALIDATION_EXAMPLES,
@@ -277,7 +280,7 @@ markdown("""
 
 `AutoModelForCausalLM` 加载 `Qwen3_5ForCausalLM`，不加载 vision tower。
 加载 NF4 量化基座并准备 k-bit 训练；非量化参数按 PEFT 规范保留 FP32，
-前向使用 FP16 autocast。明确核实 DeltaNet 使用原生实现，不加载或编译 FLA。
+前向和反向使用 FP32，不启用 FP16 autocast。明确核实 DeltaNet 使用原生实现，不加载或编译 FLA。
 基线与重载 adapter 使用相同量化及 k-bit 准备流程、相同测试题和 greedy decoding。
 原生路径的速度与显存必须在实际 T4 会话测量，不承诺未执行的 GPU 结果。
 """)
@@ -285,10 +288,10 @@ code("""
 def load_base():
     quantization = BitsAndBytesConfig(
         load_in_4bit=True, bnb_4bit_quant_type="nf4",
-        bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.float16,
+        bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.float32,
     )
     value = AutoModelForCausalLM.from_pretrained(
-        BASE_MODEL, revision=BASE_REVISION, dtype=torch.float16,
+        BASE_MODEL, revision=BASE_REVISION, dtype=torch.float32,
         quantization_config=quantization,
         device_map={"": 0}, attn_implementation="sdpa", trust_remote_code=False,
     )
@@ -321,7 +324,7 @@ def generate_answer(model, messages, max_new_tokens):
     if max_new_tokens <= 0:
         raise ValueError("Prompt leaves no generation budget.")
     model.eval()
-    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+    with torch.inference_mode():
         output = model.generate(
             **inputs, max_new_tokens=max_new_tokens, do_sample=False,
             use_cache=True, pad_token_id=tokenizer.pad_token_id,
@@ -340,7 +343,7 @@ def evaluate_snapshot(model, name):
     for features in test_tokens:
         batch = {key: value.to("cuda") for key, value in collator([features]).items()}
         count = int((batch["labels"][:, 1:] != -100).sum())
-        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+        with torch.inference_mode():
             loss = model(**batch, use_cache=False).loss
         if not torch.isfinite(loss):
             raise RuntimeError("Non-finite evaluation loss.")
@@ -382,7 +385,8 @@ markdown("""
 
 适配普通注意力 `q/k/v/o_proj`、DeltaNet `in_proj_qkv/z/b/a`、`out_proj`
 及 MLP `gate/up/down_proj`；不训练 embeddings/lm_head 或视觉模块。
-使用 PEFT k-bit 准备和 FP32 LoRA 参数，Trainer 自动进行 FP16 loss scaling。
+使用 PEFT k-bit 准备和 FP32 LoRA 参数，Trainer 关闭 FP16/BF16，不使用 loss scaling。
+`smoke_gradients.json` 记录冒烟梯度诊断；每次 optimizer 更新前检查梯度，异常则停止并保存参数名。
 启动前检查 trainable 参数和梯度。每 25 optimizer steps 验证／保存，
 使用验证 loss 选择 checkpoint，不依据测试集选择。断线后从单元 2 起重跑，
 相同配置自动恢复仍存在于本地目录的最后 checkpoint；删除或回收运行时后无法自动恢复。
@@ -404,27 +408,19 @@ model = get_peft_model(model, LoraConfig(
 ))
 model.print_trainable_parameters()
 if any(parameter.dtype != torch.float32 for parameter in model.parameters() if parameter.requires_grad):
-    raise RuntimeError("FP16 QLoRA requires FP32 trainable adapter parameters for loss scaling.")
+    raise RuntimeError("FP32 QLoRA requires FP32 trainable adapter parameters.")
 model.config.use_cache = False
 model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 model.enable_input_require_grads()
 model.train()
 smoke = {key: value.to("cuda") for key, value in collator([train_tokens[0]]).items()}
-with torch.autocast("cuda", dtype=torch.float16):
-    loss = model(**smoke).loss
+loss = model(**smoke).loss
 if not torch.isfinite(loss):
     raise RuntimeError("Non-finite training smoke loss.")
 loss.backward()
-if any(
-    parameter.grad is not None and not bool(torch.isfinite(parameter.grad).all())
-    for parameter in model.parameters() if parameter.requires_grad
-):
-    raise RuntimeError("Non-finite FP16 smoke gradients; do not start training.")
-if not any(
-    parameter.grad is not None and bool((parameter.grad != 0).any())
-    for parameter in model.parameters() if parameter.requires_grad
-):
-    raise RuntimeError("No nonzero LoRA gradients.")
+smoke_report = gradient_report(model)
+(RUN_DIR / "smoke_gradients.json").write_text(json.dumps(smoke_report, indent=2))
+validate_gradient_report(smoke_report)
 print("Forward/backward smoke loss:", float(loss.detach()))
 model.zero_grad(set_to_none=True)
 del smoke, loss
@@ -439,7 +435,8 @@ training_args = TrainingArguments(
     per_device_train_batch_size=1, per_device_eval_batch_size=1,
     gradient_accumulation_steps=GRADIENT_ACCUMULATION, learning_rate=LEARNING_RATE,
     warmup_ratio=0.05, weight_decay=0.01, lr_scheduler_type="cosine",
-    bf16=False, fp16=True, tf32=False, optim="adamw_torch",
+    bf16=False, fp16=False, tf32=False, optim="adamw_torch",
+    logging_nan_inf_filter=False,
     gradient_checkpointing=True, gradient_checkpointing_kwargs={"use_reentrant": False},
     logging_steps=10, eval_strategy="steps", eval_steps=25,
     save_strategy="steps", save_steps=25, save_total_limit=2,
@@ -447,9 +444,19 @@ training_args = TrainingArguments(
     greater_is_better=False, report_to="none", seed=SEED, data_seed=SEED,
     dataloader_num_workers=0, remove_unused_columns=False,
 )
+class FiniteGradientCallback(TrainerCallback):
+    def on_pre_optimizer_step(self, args, state, control, model=None, **kwargs):
+        report = gradient_report(model)
+        if report["nonfinite"] or not report["nonzero_parameters"]:
+            report["global_step"] = state.global_step
+            (RUN_DIR / "failed_gradients.json").write_text(json.dumps(report, indent=2))
+            validate_gradient_report(report)
+
+
 trainer = Trainer(
     model=model, args=training_args, train_dataset=train_tokens,
     eval_dataset=validation_tokens, data_collator=collator, processing_class=tokenizer,
+    callbacks=[FiniteGradientCallback()],
 )
 checkpoint_state = (
     json.loads((Path(checkpoint) / "trainer_state.json").read_text())
@@ -600,7 +607,7 @@ tags:
 ---
 # {"qwen3.5-cyber-4b" if EXPORT_MERGED else "qwen3.5-cyber-4b-lora"}
 
-Text-only NF4 4-bit QLoRA SFT with FP16 compute on Qwen/Qwen3.5-4B.
+Text-only NF4 4-bit QLoRA SFT with FP32 compute on Qwen/Qwen3.5-4B.
 The default artifact is a PEFT adapter, not standalone full model weights.
 Optional full FP16 CPU merge is verified only if export_report says verified.
 Performance metrics below are measured on the NF4 adapter, not a full-precision merged model.
@@ -641,6 +648,7 @@ for directory in [ADAPTER_DIR] + ([MERGED_DIR] if EXPORT_MERGED else []):
         "run_config.json", "data_report.json", "comparison.json", "export_report.json",
         "checkpoint_selection.json", "tokenization_report.json",
         "training_memory.json",
+        "smoke_gradients.json",
     ):
         source = RUN_DIR / "prepared" / filename if filename == "data_report.json" else RUN_DIR / filename
         shutil.copy2(source, directory / filename)

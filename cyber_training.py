@@ -32,6 +32,36 @@ def native_delta_rule_fp32(function, query, *args, **kwargs):
         return function(query, *args, **kwargs)
 
 
+def gradient_report(model):
+    import torch
+
+    report = {"parameters_with_grad": 0, "nonzero_parameters": 0, "nonfinite": []}
+    for name, parameter in model.named_parameters():
+        if not parameter.requires_grad or parameter.grad is None:
+            continue
+        report["parameters_with_grad"] += 1
+        finite = torch.isfinite(parameter.grad)
+        if not bool(finite.all()):
+            report["nonfinite"].append(
+                {
+                    "name": name,
+                    "dtype": str(parameter.grad.dtype),
+                    "nonfinite_elements": int((~finite).sum()),
+                }
+            )
+        elif bool((parameter.grad != 0).any()):
+            report["nonzero_parameters"] += 1
+    return report
+
+
+def validate_gradient_report(report):
+    if report["nonfinite"]:
+        names = ", ".join(item["name"] for item in report["nonfinite"][:8])
+        raise RuntimeError(f"Non-finite gradients in {names}; optimizer update is blocked.")
+    if not report["nonzero_parameters"]:
+        raise RuntimeError("No nonzero trainable gradients; optimizer update is blocked.")
+
+
 def render_prompt(tokenizer, messages):
     return tokenizer.apply_chat_template(
         messages,
