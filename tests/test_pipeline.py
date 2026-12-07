@@ -1,11 +1,13 @@
 import ast
 import json
+import os
+import shutil
 import tempfile
 import unittest
+import zipfile
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import nbformat
 import torch
@@ -355,40 +357,82 @@ class MetricTests(unittest.TestCase):
 
 
 class NotebookTests(unittest.TestCase):
-    def test_drive_mount_reauthorizes_and_only_explains_credential_errors(self):
+    def test_local_storage_creates_directories_without_google_authorization(self):
         notebook = nbformat.read(ROOT / "qwen3_5_cyber_4b_t4.ipynb", as_version=4)
         configuration = next(
             cell.source
             for cell in notebook.cells
             if cell.cell_type == "code" and 'RUN_NAME = "' in cell.source
         )
-        drive_branch = next(
+        tree = ast.parse(configuration)
+        self.assertFalse(
+            any(
+                isinstance(node, ast.ImportFrom) and (node.module or "").startswith("google.colab")
+                for node in ast.walk(tree)
+            )
+        )
+        start = next(
+            index
+            for index, statement in enumerate(tree.body)
+            if isinstance(statement, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "STORAGE"
+                for target in statement.targets
+            )
+        )
+        storage_code = compile(
+            ast.Module(body=tree.body[start:], type_ignores=[]), "<local-storage>", "exec"
+        )
+        with tempfile.TemporaryDirectory() as output:
+            environment = {
+                "Path": lambda path: Path(output) / path.removeprefix("/content/"),
+                "RUN_NAME": "test-run",
+                "os": os,
+            }
+            exec(storage_code, environment)
+            self.assertTrue(environment["RUN_DIR"].is_dir())
+            self.assertTrue(environment["CACHE_DIR"].is_dir())
+            self.assertEqual(environment["RUN_DIR"], Path(output) / "cyber-models/test-run")
+
+    def test_adapter_zip_excludes_sibling_training_data_and_checkpoints(self):
+        notebook = nbformat.read(ROOT / "qwen3_5_cyber_4b_t4.ipynb", as_version=4)
+        source = next(
+            cell.source
+            for cell in notebook.cells
+            if cell.cell_type == "code" and "ADAPTER_ZIP =" in cell.source
+        )
+        archive_statement = next(
             statement
-            for statement in ast.parse(configuration).body
-            if isinstance(statement, ast.If) and ast.unparse(statement.test) == "USE_DRIVE"
+            for statement in ast.parse(source).body
+            if isinstance(statement, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "ADAPTER_ZIP"
+                for target in statement.targets
+            )
         )
-        mount_try = next(
-            statement for statement in drive_branch.body if isinstance(statement, ast.Try)
+        archive_code = compile(
+            ast.Module(body=[archive_statement], type_ignores=[]), "<adapter-zip>", "exec"
         )
-        mount_code = compile(ast.Module(body=[mount_try], type_ignores=[]), "<drive-mount>", "exec")
-
-        class MessageError(Exception):
-            pass
-
-        mount = Mock()
-        environment = {"drive": SimpleNamespace(mount=mount), "MessageError": MessageError}
-        exec(mount_code, environment)
-        mount.assert_called_once_with("/content/drive", force_remount=True)
-        credential_error = MessageError("Error: credential propagation was unsuccessful")
-        mount.side_effect = credential_error
-        with self.assertRaisesRegex(RuntimeError, "no local storage fallback") as raised:
-            exec(mount_code, environment)
-        self.assertIs(raised.exception.__cause__, credential_error)
-        other_error = MessageError("Different filesystem error")
-        mount.side_effect = other_error
-        with self.assertRaises(MessageError) as raised:
-            exec(mount_code, environment)
-        self.assertIs(raised.exception, other_error)
+        with tempfile.TemporaryDirectory() as output:
+            run_dir = Path(output)
+            adapter_dir = run_dir / "qwen3.5-cyber-4b-lora"
+            adapter_dir.mkdir()
+            (adapter_dir / "adapter_config.json").write_text("{}")
+            (adapter_dir / "comparison.json").write_text("{}")
+            (run_dir / "train.jsonl").write_text("excluded")
+            (run_dir / "checkpoints").mkdir()
+            (run_dir / "checkpoints/state.json").write_text("excluded")
+            environment = {"RUN_DIR": run_dir, "ADAPTER_DIR": adapter_dir, "shutil": shutil}
+            exec(archive_code, environment)
+            with zipfile.ZipFile(environment["ADAPTER_ZIP"]) as archive:
+                files = {name for name in archive.namelist() if not name.endswith("/")}
+            self.assertEqual(
+                files,
+                {
+                    "qwen3.5-cyber-4b-lora/adapter_config.json",
+                    "qwen3.5-cyber-4b-lora/comparison.json",
+                },
+            )
 
     def test_t4_runtime_accepts_16gb_without_bf16(self):
         notebook = nbformat.read(ROOT / "qwen3_5_cyber_4b_t4.ipynb", as_version=4)

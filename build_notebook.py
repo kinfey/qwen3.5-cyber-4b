@@ -38,9 +38,11 @@ Notebook 初始不含任何训练输出；运行完成后才会有模型和真�
 请先「断开连接并删除运行时」获得干净会话，避免此前安装的 FLA 内核被错误用于 T4。
 GPU 类型和额度由 Google 分配，Notebook 会检查 T4 型号及至少 14 GiB 可见显存。
 按顺序运行全部单元。首次安装后若提示已加载旧版本，重启会话并从配置单元继续。
-默认挂载 Google Drive 保存 checkpoint／模型，需授权；原始 Kaggle 数据只缓存于 `/content`。
-默认 adapter 流程建议预留 5 GB 持久化存储及 12 GB 临时磁盘；
+所有 checkpoint、模型和报告保存到 Colab 本地 `/content/cyber-models/`，不挂载 Google Drive。
+默认 adapter 流程建议预留至少 17 GB 本地磁盘，包含模型缓存、checkpoint 和成果 ZIP；
 可选合并另需至少 20 GiB 可用 CPU RAM 和更多存储。训练会消耗计算额度，不承诺固定耗时或效果。
+**本地目录不是永久存储**：删除、重新分配或回收运行时会清空 `/content`；
+运行完成后可在左侧「文件」面板下载 adapter ZIP。
 
 **参考与区别：**
 [DataCamp Qwen3 SFT](https://www.datacamp.com/tutorial/fine-tuning-qwen3) 提供 LoRA/SFT 流程；
@@ -68,7 +70,7 @@ subprocess.check_call([
 """)
 
 markdown("""
-## 2. 配置、T4 检查及持久化
+## 2. 配置、T4 检查及本地目录
 
 `RUN_NAME` 不同即独立实验。针对 T4 16GB，默认 1 epoch、512 tokens、micro-batch 1、
 梯度累计 16、LoRA rank 8、学习率 1e-4；NF4 + double quant，FP16 计算。
@@ -79,20 +81,9 @@ DeltaNet 递推保持 FP32 数学，避免外层 FP16 autocast 降低其内部�
 验证最多 32 条，生成测试每标签最多 10 条加 8 条证据提取题；每 25 optimizer steps 保存并验证。
 遇到 OOM 可在新 `RUN_NAME` 下减少 `MAX_LENGTH`；变更数据／参数不能复用旧 checkpoint。
 
-### Google Drive 授权失败时
-
-保留 `USE_DRIVE=True`；挂载时使用 `force_remount=True` 重新发起授权。
-如果出现 `credential propagation was unsuccessful`：
-1. 在正常浏览器窗口打开 Colab 和 Google Drive，确认使用同一个 Google 账号。
-2. 允许 Google 授权弹窗；检查针对 Colab/Google 登录站点的 Cookie 限制及浏览器扩展拦截。
-3. 完成 Google 的授权流程，刷新 Notebook 后重新运行本配置单元。
-4. 若仍失败，在新 Colab Notebook 中仅运行 `drive.mount` 验证；账号／学校或公司策略问题需管理员处理，
-   也可能是 Google 服务问题，代码不能保证修复。
-
-Google 官方曾确认并修复同类平台故障：
-[colabtools #6254](https://github.com/googlecolab/colabtools/issues/6254)。
-需要更换运行时时，请先下载 `/content` 内需要保留的临时文件；Drive 中已有文件不会因此被删除。
-本 Notebook 不会在授权失败时偷偷切换本地保存，训练在挂载成功前不会开始。
+配置单元不导入 Google Drive，也不调用 Google 授权握手。
+`STORAGE` 默认是 `/content/cyber-models`，可改为当前运行时可写的本地路径。
+只有在原运行时及本地 checkpoint 仍存在时才能自动续训；删除运行时前请先下载成果。
 """)
 code("""
 import gc
@@ -125,7 +116,6 @@ EPOCHS = 1
 LEARNING_RATE = 1e-4
 LORA_RANK = 8
 GRADIENT_ACCUMULATION = 16
-USE_DRIVE = True
 RESUME = True
 EXPORT_MERGED = False
 PUBLISH_TO_HUB = False
@@ -152,32 +142,14 @@ versions = {name: importlib.metadata.version(name) for name in (
 print({"GPU": gpu.name, "VRAM_GB": round(gpu.total_memory / 2**30, 1), **versions})
 set_seed(SEED)
 torch.backends.cuda.matmul.allow_tf32 = False
-if USE_DRIVE:
-    from google.colab import drive
-    from google.colab._message import MessageError
-    try:
-        drive.mount("/content/drive", force_remount=True)
-    except MessageError as error:
-        if "credential propagation was unsuccessful" not in str(error).casefold():
-            raise
-        raise RuntimeError(
-            "Google Drive credential propagation failed; training has not started and no local "
-            "storage fallback was used. Sign in to Colab and Drive with the same Google account, "
-            "allow the Google authorization window, check site-specific cookie restrictions, "
-            "then refresh the notebook and rerun this cell. If the same error occurs in a new "
-            "notebook containing only drive.mount, check account/admin policies or Colab service "
-            "issues: https://github.com/googlecolab/colabtools/issues/6254"
-        ) from error
-    STORAGE = Path("/content/drive/MyDrive/cyber-models")
-else:
-    STORAGE = Path("/content/cyber-models")
-    print("WARNING: local /content artifacts disappear when Colab disconnects.")
+STORAGE = Path("/content/cyber-models")
+print("WARNING: /content is temporary and is lost when this runtime is deleted or reclaimed. Download your results.")
 RUN_DIR = STORAGE / RUN_NAME
 RUN_DIR.mkdir(parents=True, exist_ok=True)
 CACHE_DIR = Path("/content/cyber-data")
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-print("Drive output:" if USE_DRIVE else "Temporary local output:", RUN_DIR)
+print("Local output:", RUN_DIR)
 """)
 
 markdown("""
@@ -413,7 +385,7 @@ markdown("""
 使用 PEFT k-bit 准备和 FP32 LoRA 参数，Trainer 自动进行 FP16 loss scaling。
 启动前检查 trainable 参数和梯度。每 25 optimizer steps 验证／保存，
 使用验证 loss 选择 checkpoint，不依据测试集选择。断线后从单元 2 起重跑，
-相同配置自动恢复最后 checkpoint；Google Drive 断连仍可能导致最后一次写入失败。
+相同配置自动恢复仍存在于本地目录的最后 checkpoint；删除或回收运行时后无法自动恢复。
 """)
 code("""
 torch.cuda.reset_peak_memory_stats()
@@ -673,6 +645,12 @@ for directory in [ADAPTER_DIR] + ([MERGED_DIR] if EXPORT_MERGED else []):
         source = RUN_DIR / "prepared" / filename if filename == "data_report.json" else RUN_DIR / filename
         shutil.copy2(source, directory / filename)
 print("Artifacts saved to", RUN_DIR)
+ADAPTER_ZIP = shutil.make_archive(
+    str(RUN_DIR / "qwen3.5-cyber-4b-lora"), "zip",
+    root_dir=str(RUN_DIR), base_dir=ADAPTER_DIR.name,
+)
+print("Adapter and reports ZIP:", ADAPTER_ZIP)
+print("Download this ZIP from the Colab Files sidebar before deleting or releasing the runtime.")
 """)
 
 markdown("""
@@ -682,7 +660,7 @@ markdown("""
 `HF_REPO_ID="你的用户名/qwen3.5-cyber-4b"`。需在 Colab Secrets 添加 `HF_TOKEN`
 并允许当前 Notebook 访问；只发布模型／adapter／汇总报告，不上传训练文本或预测样本。
 默认创建 **私有** HF 仓库，公开发布需另行审查并手动更改可见性。
-Google Drive 已是默认持久化路径，无需发布即可使用。
+默认仅保存到本地目录，无需发布或 Google Drive 授权；请及时下载成果 ZIP。
 """)
 code("""
 if PUBLISH_TO_HUB:
@@ -699,7 +677,7 @@ if PUBLISH_TO_HUB:
     )
     print(f"https://huggingface.co/{HF_REPO_ID}")
 else:
-    print("Hub upload disabled. Your model remains in the configured persistent output folder.")
+    print("Hub upload disabled. Results are in the temporary local output folder; download the adapter ZIP to keep them.")
 """)
 
 notebook = {

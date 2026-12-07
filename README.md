@@ -9,16 +9,14 @@
 ## Colab 使用
 
 1. 点击上方 **T4 新链接**，先「断开连接并删除运行时」获得干净会话，再选择 **T4 GPU**。不要使用之前安装了 FLA 的 A100 会话；Notebook 会检查 T4 和至少 14 GiB 可见显存。
-2. 顺序运行全部单元；授权 Google Drive 挂载。默认保存至 `MyDrive/cyber-models/qwen3.5-cyber-4b-t4-qlora-v1/`，建议预留 5 GB 持久化存储及 12 GB 临时磁盘。安装依赖若遇到已加载旧版本，重启会话后从配置单元继续。
-3. 训练后查看 `comparison.json`、`checkpoint_selection.json`、`export_report.json`；adapter 位于 `qwen3.5-cyber-4b-lora/`。默认 `EXPORT_MERGED=False`，不会把 adapter 目录称为完整模型。
+2. 顺序运行全部单元，**不挂载 Google Drive，不执行 Google 授权握手**。默认保存至 Colab 本地 `/content/cyber-models/qwen3.5-cyber-4b-t4-qlora-v1/`，建议预留至少 17 GB 本地磁盘。安装依赖若遇到已加载旧版本，重启会话后从配置单元继续。
+3. 训练后查看 `comparison.json`、`checkpoint_selection.json`、`export_report.json`；adapter 位于 `qwen3.5-cyber-4b-lora/`，同目录生成 `qwen3.5-cyber-4b-lora.zip`，包含 adapter、tokenizer、模型卡和汇总报告。可从 Colab 左侧「文件」面板下载 ZIP。默认 `EXPORT_MERGED=False`，不会把 adapter 目录称为完整模型。
 
-### Google Drive 凭据传递失败
+### 本地成果与续训
 
-`MessageError: credential propagation was unsuccessful` 发生在 Google Drive 授权握手，不是模型或 T4 错误。默认仍保留 `USE_DRIVE=True`，使用 `drive.mount("/content/drive", force_remount=True)` 重新发起授权；失败会停止，不自动改成本地保存。
+`STORAGE` 默认是 `/content/cyber-models`，可改为当前 Colab 运行时可写的本地路径。配置单元已移除 Drive 挂载，因此不再触发之前的 `credential propagation was unsuccessful` 授权流程。
 
-在正常浏览器窗口确认 Colab 和 Google Drive 使用同一账号，允许 Google 授权弹窗，检查针对 Colab/Google 登录站点的 Cookie 限制和扩展拦截；完成授权后刷新 Notebook，重新运行配置单元。若仍失败，用新的空 Notebook 只运行 `drive.mount` 验证，并检查学校／公司账号策略或 Google 服务状态。Google 官方曾确认并修复同类平台故障：[colabtools #6254](https://github.com/googlecolab/colabtools/issues/6254)；重新挂载不能保证修复平台或账号问题。
-
-删除／更换运行时前请先下载 `/content` 中需要保留的文件；Drive 中已有 checkpoint 不会被删除。授权和挂载成功前，训练不会启动。
+**`/content` 不是电脑本地硬盘，也不是永久存储。** 删除、重新分配或回收 Colab 运行时会清空文件；请先下载 ZIP。ZIP 不包含原始训练记录、预测文本或 optimizer checkpoint，也不包含可选的完整合并模型。若需要跨运行时续训，必须另行下载并恢复整个 `checkpoints/` 目录和匹配的配置／数据文件。
 
 针对 T4 16GB，使用 NF4 + double quant、**FP16**、**512 tokens**、micro-batch 1、梯度累计 16、LoRA rank 8、学习率 1e-4 和梯度 checkpointing。禁用 BF16/TF32，不安装 FLA/FlashAttention/causal-conv1d；明确使用 SDPA 和 Transformers 原生 PyTorch DeltaNet，递推内部保持 FP32 数学。原生路径较慢，实际 T4 显存、吞吐和训练效果仍需在 Colab 验证；运行后 `training_memory.json` 会记录真实训练显存峰值。
 
@@ -28,7 +26,7 @@
 
 旧 [A100 Notebook](https://colab.research.google.com/github/kinfey/qwen3.5-cyber-4b/blob/main/qwen3_5_cyber_4b_a100.ipynb) 保留其原配置；T4 请使用上方新链接。旧会话的运行输出及本地 IDE 设置不被覆盖，新运行目录不复用此前不同配置的 checkpoint。
 
-断线后按同样配置从 Notebook 配置单元起重跑，自动恢复最新 checkpoint。数据、依赖或训练参数变化时必须更改 `RUN_NAME`。Google Drive 不保证写入过程不被断线打断。
+原运行时和文件仍存活时，可按同样配置从 Notebook 配置单元起重跑，自动恢复最新本地 checkpoint。数据、依赖或训练参数变化时必须更改 `RUN_NAME`；新运行时没有旧文件时不能直接续训。
 
 公开 Kaggle v1 下载通常不需 key；失败会停止。可手动下载原始 v1 ZIP，上传为 `/content/cyber-data/kaggle-v1.zip` 后继续。严格校验 v1 SHA256。不要把 Kaggle key、HF token 或训练原文提交到仓库。
 
@@ -47,7 +45,7 @@
 - [Qwen 官方模型](https://huggingface.co/Qwen/Qwen3.5-4B)：Apache-2.0，固定 revision `851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a`。
 - 数据聚合作者 **Uneeb Zulfiqar / chuneeb**，Kaggle 标记 **CC BY 4.0**；本项目对记录进行过滤、JSON 转换及重新分割。各上游数据的许可需单独核实：S-Labs 标记 MIT；deepset 卡存在 Apache-2.0/CC BY 4.0 不一致元数据；另含 CISA KEV、NVD 与聚合作者整理的防御记录。聚合许可不自动覆盖第三方权利。
 
-默认仅 Google Drive 保存。可选 HF 上传使用 Colab Secrets 的 `HF_TOKEN`，默认私有仓库；公开或商业发布前请核实数据授权与模型表现。
+默认仅本地保存并生成 adapter ZIP，不自动上传或下载。可选 HF 上传使用 Colab Secrets 的 `HF_TOKEN`，默认私有仓库；公开或商业发布前请核实数据授权与模型表现。
 
 ## 本地复现
 
