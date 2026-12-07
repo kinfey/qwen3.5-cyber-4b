@@ -1,18 +1,20 @@
 # Qwen3.5-Cyber-4B
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/kinfey/qwen3.5-cyber-4b/blob/main/qwen3_5_cyber_4b_h100.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/kinfey/qwen3.5-cyber-4b/blob/main/qwen3_5_cyber_4b_a100.ipynb)
 
-使用 [Kaggle AI Agent Cybersecurity Dataset 2026](https://www.kaggle.com/datasets/chuneeb/ai-agent-cybersecurity-dataset-2026/data)，在 Google Colab **H100** 上对 `Qwen/Qwen3.5-4B` 做文本 BF16 LoRA SFT，导出 adapter 与完整合并文本模型 `qwen3.5-cyber-4b`。
+使用 [Kaggle AI Agent Cybersecurity Dataset 2026](https://www.kaggle.com/datasets/chuneeb/ai-agent-cybersecurity-dataset-2026/data)，在 Google Colab **A100 40GB / 80GB** 上对 `Qwen/Qwen3.5-4B` 做文本 BF16 LoRA SFT，导出 adapter 与完整合并文本模型 `qwen3.5-cyber-4b`。
 
 **这是训练工程，不是已经训练好的模型。** 仓库不包含权重或虚构指标；你在 Colab 运行完成后，Notebook 会保存真实训练结果、重载测试和模型权重。
 
 ## Colab 使用
 
-1. 点击上方按钮，在「运行时 → 更改运行时类型」选择 **H100 GPU**，建议高内存。H100 是否可用取决于 Google 账户、计划、区域及额度；Notebook 会核实实际 GPU 并拒绝其他型号。
-2. 顺序运行全部单元；授权 Google Drive 挂载。默认保存至 `MyDrive/cyber-models/qwen3.5-cyber-4b-h100-v1/`，建议至少预留 40 GB。安装依赖若遇到已加载旧版本，重启会话后从配置单元继续。
+1. 点击上方按钮，在「运行时 → 更改运行时类型」选择 **A100 GPU**，建议高内存。支持 `NVIDIA A100-SXM4-40GB` 及 A100 80GB，检查至少 38 GiB 可见显存；A100 是否可用取决于 Google 账户、计划、区域及额度。
+2. 顺序运行全部单元；授权 Google Drive 挂载。默认保存至 `MyDrive/cyber-models/qwen3.5-cyber-4b-a100-v1/`，建议至少预留 40 GB。安装依赖若遇到已加载旧版本，重启会话后从配置单元继续。
 3. 训练后查看 `comparison.json`、`checkpoint_selection.json`、`export_report.json`；权重位于 `qwen3.5-cyber-4b/`，adapter 位于 `qwen3.5-cyber-4b-lora/`。只有合并模型重载校验通过，`merged_verified` 才为 `true`。
 
-默认 2 epochs、2048 tokens、micro-batch 1、梯度累计 8、LoRA rank 16、学习率 1e-4，BF16 基座、SDPA + FLA。不需要 NF4/bitsandbytes，也不是全参数微调。超长样本整条丢弃并记录，不截断回答。
+针对 A100 40GB，默认 2 epochs、**1536 tokens**、micro-batch 1、梯度累计 8、LoRA rank 16、学习率 1e-4，保留 BF16、梯度 checkpointing、SDPA + FLA 以控制显存。不需要 NF4/bitsandbytes，也不是全参数微调。1536 tokens 覆盖已检查的 v1 样本；超长样本整条丢弃并记录，不截断回答。实际 A100 训练显存和效果仍需在 Colab 执行验证。
+
+请从上方新链接重新打开 Notebook，避免继续执行已缓存的旧 GPU 检查单元。旧文件名入口也已同步为 A100 配置，保留以兼容之前的 Colab 链接；新的运行目录不复用此前不同配置的 checkpoint。
 
 断线后按同样配置从 Notebook 配置单元起重跑，自动恢复最新 checkpoint。数据、依赖或训练参数变化时必须更改 `RUN_NAME`。Google Drive 不保证写入过程不被断线打断。
 
@@ -48,4 +50,4 @@ python3 build_notebook.py
 .venv/bin/python -m ruff check .
 ```
 
-本地 CPU 小模型验证不等同于真实 H100 全量微调。实际训练与测试必须在你的 Colab H100 会话执行。
+本地 CPU 小模型验证不等同于真实 A100 全量微调。实际训练与测试必须在你的 Colab A100 会话执行。

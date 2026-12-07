@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import nbformat
 import torch
@@ -306,8 +307,47 @@ class MetricTests(unittest.TestCase):
 
 
 class NotebookTests(unittest.TestCase):
+    def test_a100_runtime_accepts_40gb_and_80gb_but_rejects_small_partitions(self):
+        notebook = nbformat.read(ROOT / "qwen3_5_cyber_4b_a100.ipynb", as_version=4)
+        configuration = next(
+            cell.source
+            for cell in notebook.cells
+            if cell.cell_type == "code" and 'RUN_NAME = "' in cell.source
+        )
+        checks = []
+        for statement in ast.parse(configuration).body:
+            if isinstance(statement, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "gpu" for target in statement.targets
+            ):
+                checks.append(statement)
+            elif isinstance(statement, ast.If) and any(
+                marker in ast.unparse(statement.test) for marker in ("torch.cuda.", "gpu.")
+            ):
+                checks.append(statement)
+        runtime_checks = compile(ast.Module(body=checks, type_ignores=[]), "<gpu-checks>", "exec")
+        for name, memory, accepted in (
+            ("NVIDIA A100-SXM4-40GB", 40, True),
+            ("NVIDIA A100-SXM4-80GB", 80, True),
+            ("NVIDIA A100-SXM4-40GB MIG 2g.20gb", 20, False),
+            ("Tesla T4", 16, False),
+        ):
+            cuda = SimpleNamespace(
+                is_available=lambda: True,
+                is_bf16_supported=lambda: True,
+                get_device_properties=lambda _: SimpleNamespace(
+                    name=name,
+                    total_memory=memory * 2**30,
+                ),
+            )
+            with self.subTest(gpu=name):
+                if accepted:
+                    exec(runtime_checks, {"torch": SimpleNamespace(cuda=cuda)})
+                else:
+                    with self.assertRaises(RuntimeError):
+                        exec(runtime_checks, {"torch": SimpleNamespace(cuda=cuda)})
+
     def test_notebook_schema_code_and_embedded_sources(self):
-        notebook = nbformat.read(ROOT / "qwen3_5_cyber_4b_h100.ipynb", as_version=4)
+        notebook = nbformat.read(ROOT / "qwen3_5_cyber_4b_a100.ipynb", as_version=4)
         nbformat.validate(notebook)
         sources = [cell.source for cell in notebook.cells if cell.cell_type == "code"]
         for source in sources:
@@ -321,6 +361,8 @@ class NotebookTests(unittest.TestCase):
         self.assertTrue(
             all(not cell.outputs for cell in notebook.cells if cell.cell_type == "code")
         )
+        legacy = nbformat.read(ROOT / "qwen3_5_cyber_4b_h100.ipynb", as_version=4)
+        self.assertEqual(notebook, legacy)
 
 
 if __name__ == "__main__":

@@ -25,17 +25,18 @@ def code(text):
 
 
 markdown("""
-# Qwen3.5-Cyber-4B · H100 防御型微调
+# Qwen3.5-Cyber-4B · A100 防御型微调
 
-[在 Colab 打开](https://colab.research.google.com/github/kinfey/qwen3.5-cyber-4b/blob/main/qwen3_5_cyber_4b_h100.ipynb)
+[在 Colab 打开](https://colab.research.google.com/github/kinfey/qwen3.5-cyber-4b/blob/main/qwen3_5_cyber_4b_a100.ipynb)
 
 基座：`Qwen/Qwen3.5-4B`；方法：文本解码器 **BF16 LoRA SFT**，非全参数微调。
 输出：`qwen3.5-cyber-4b-lora` adapter 和 `qwen3.5-cyber-4b` 合并文本模型。
 这是防御型分类／证据提取模型，不是已验证的渗透测试或自主工具调用 agent。
 Notebook 初始不含任何训练输出；运行完成后才会有模型和真实指标。
 
-**运行前：** 在「运行时 → 更改运行时类型」选择 **H100 GPU**，建议高内存。
-GPU 类型和额度由 Google 分配；没有 H100 时本 Notebook 会报错，不自动换成 T4。
+**运行前：** 在「运行时 → 更改运行时类型」选择 **A100 GPU**，建议高内存。
+适配 **NVIDIA A100-SXM4-40GB**，也支持 A100 80GB；不自动换成 T4。
+GPU 类型和额度由 Google 分配，Notebook 会检查 A100 型号及至少 38 GiB 可见显存。
 按顺序运行全部单元。首次安装后若提示已加载旧版本，重启会话并从配置单元继续。
 默认挂载 Google Drive 保存 checkpoint／模型，需授权；原始 Kaggle 数据只缓存于 `/content`。
 请预留至少 40 GB 存储；训练会消耗你的 Colab 计算额度，不承诺固定耗时或效果。
@@ -66,12 +67,13 @@ subprocess.check_call([
 """)
 
 markdown("""
-## 2. 配置、H100 检查及持久化
+## 2. 配置、A100 检查及持久化
 
-`RUN_NAME` 不同即独立实验。默认 2 epochs、2048 tokens、micro-batch 1、
+`RUN_NAME` 不同即独立实验。针对 A100 40GB，默认 2 epochs、1536 tokens、micro-batch 1、
 梯度累计 8、LoRA rank 16、学习率 1e-4；使用 FLA 加速混合线性注意力，
 普通注意力使用 PyTorch SDPA，避免编译 FlashAttention/causal-conv1d。
 Native convolution 仍可工作；FLA 安装失败必须修复，不能静默转成慢速路径。
+保留 BF16、梯度 checkpointing 和梯度累计，控制训练显存；1536-token 上限覆盖已检查的 v1 样本。
 遇到 OOM 可在新 `RUN_NAME` 下减少 `MAX_LENGTH`；变更数据／参数不能复用旧 checkpoint。
 """)
 code("""
@@ -96,8 +98,8 @@ from transformers.trainer_utils import get_last_checkpoint
 SEED = 42
 BASE_MODEL = "Qwen/Qwen3.5-4B"
 BASE_REVISION = "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
-RUN_NAME = "qwen3.5-cyber-4b-h100-v1"
-MAX_LENGTH = 2048
+RUN_NAME = "qwen3.5-cyber-4b-a100-v1"
+MAX_LENGTH = 1536
 EPOCHS = 2
 LEARNING_RATE = 1e-4
 LORA_RANK = 16
@@ -114,10 +116,12 @@ MAX_VALIDATION_EXAMPLES = 256
 if Version(torch.__version__.split("+")[0]) < Version("2.6"):
     raise RuntimeError("Use a current Colab GPU runtime with PyTorch >= 2.6.")
 if not torch.cuda.is_available():
-    raise RuntimeError("No CUDA GPU. Select an H100 runtime in Colab.")
+    raise RuntimeError("No CUDA GPU. Select an A100 runtime in Colab.")
 gpu = torch.cuda.get_device_properties(0)
-if "H100" not in gpu.name.upper():
-    raise RuntimeError(f"Expected H100, received {gpu.name}. Change Colab runtime.")
+if "A100" not in gpu.name.upper():
+    raise RuntimeError(f"Expected A100, received {gpu.name}. Change Colab runtime.")
+if gpu.total_memory < 38 * 2**30:
+    raise RuntimeError("A100 training requires a 40GB or 80GB runtime, not a smaller GPU partition.")
 if not torch.cuda.is_bf16_supported():
     raise RuntimeError("BF16 is unavailable on this runtime.")
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule
@@ -234,6 +238,7 @@ collator = partial(collate_examples, pad_token_id=tokenizer.pad_token_id)
 
 run_config = {
     "base_model": BASE_MODEL, "base_revision": BASE_REVISION,
+    "gpu_name": gpu.name, "gpu_vram_bytes": gpu.total_memory,
     "archive_sha256": data_report["archive_sha256"], "seed": SEED,
     "max_length": MAX_LENGTH, "epochs": EPOCHS, "learning_rate": LEARNING_RATE,
     "lora_rank": LORA_RANK, "gradient_accumulation": GRADIENT_ACCUMULATION,
@@ -259,7 +264,8 @@ markdown("""
 ## 6. 加载 Qwen3.5 文本解码器及真实基线测试
 
 `AutoModelForCausalLM` 加载 `Qwen3_5ForCausalLM`，不加载 vision tower。
-保留基座 BF16 权重，H100 80 GB 无需 NF4 量化；导出的完整模型是**文本模型**，
+针对 A100 40GB 保留基座 BF16 权重，使用 batch 1、1536 tokens 和梯度 checkpointing，
+不启用 NF4 量化；实际显存由运行时核实，不承诺未执行的 GPU 测试。导出的完整模型是**文本模型**，
 不能据此宣称保留原始视觉能力。第一次前向／生成可能需要 FLA Triton 编译。
 基线与 adapter 使用完全相同的 held-out 测试题、greedy decoding 和 token 上限。
 """)
@@ -596,7 +602,7 @@ if PUBLISH_TO_HUB:
     api.create_repo(repo_id=HF_REPO_ID, repo_type="model", private=True, exist_ok=True)
     api.upload_folder(
         repo_id=HF_REPO_ID, folder_path=str(artifact),
-        commit_message="Upload H100 defensive Qwen3.5 fine-tune and actual metrics",
+        commit_message="Upload A100 defensive Qwen3.5 fine-tune and actual metrics",
     )
     print(f"https://huggingface.co/{HF_REPO_ID}")
 else:
@@ -607,8 +613,12 @@ notebook = {
     "cells": [{**cell, "id": f"cell-{index:02d}"} for index, cell in enumerate(cells)],
     "metadata": {
         "accelerator": "GPU",
-        "colab": {"name": "qwen3_5_cyber_4b_h100.ipynb", "provenance": [], "gpuType": "H100"},
-        "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+        "colab": {"name": "qwen3_5_cyber_4b_a100.ipynb", "provenance": [], "gpuType": "A100"},
+        "kernelspec": {
+            "display_name": "Python 3 (ipykernel)",
+            "language": "python",
+            "name": "python3",
+        },
         "language_info": {"name": "python", "version": "3.11"},
     },
     "nbformat": 4,
@@ -616,8 +626,10 @@ notebook = {
 }
 
 if __name__ == "__main__":
-    destination = ROOT / "qwen3_5_cyber_4b_h100.ipynb"
-    destination.write_text(
-        json.dumps(notebook, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
-    )
-    print(destination)
+    # Keep the previous Colab URL usable with the same updated A100 configuration.
+    for filename in ("qwen3_5_cyber_4b_a100.ipynb", "qwen3_5_cyber_4b_h100.ipynb"):
+        destination = ROOT / filename
+        destination.write_text(
+            json.dumps(notebook, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
+        )
+        print(destination)
