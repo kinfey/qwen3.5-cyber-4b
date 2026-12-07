@@ -25,21 +25,22 @@ def code(text):
 
 
 markdown("""
-# Qwen3.5-Cyber-4B · A100 防御型微调
+# Qwen3.5-Cyber-4B · T4 16GB 防御型微调
 
-[在 Colab 打开](https://colab.research.google.com/github/kinfey/qwen3.5-cyber-4b/blob/main/qwen3_5_cyber_4b_a100.ipynb)
+[在 Colab 打开](https://colab.research.google.com/github/kinfey/qwen3.5-cyber-4b/blob/main/qwen3_5_cyber_4b_t4.ipynb)
 
-基座：`Qwen/Qwen3.5-4B`；方法：文本解码器 **BF16 LoRA SFT**，非全参数微调。
-输出：`qwen3.5-cyber-4b-lora` adapter 和 `qwen3.5-cyber-4b` 合并文本模型。
+基座：`Qwen/Qwen3.5-4B`；方法：文本解码器 **NF4 4-bit QLoRA + FP16 SFT**，非全参数微调。
+默认输出：`qwen3.5-cyber-4b-lora` adapter；完整合并文本模型仅在高内存 CPU 上可选导出。
 这是防御型分类／证据提取模型，不是已验证的渗透测试或自主工具调用 agent。
 Notebook 初始不含任何训练输出；运行完成后才会有模型和真实指标。
 
-**运行前：** 在「运行时 → 更改运行时类型」选择 **A100 GPU**，建议高内存。
-适配 **NVIDIA A100-SXM4-40GB**，也支持 A100 80GB；不自动换成 T4。
-GPU 类型和额度由 Google 分配，Notebook 会检查 A100 型号及至少 38 GiB 可见显存。
+**运行前：** 在「运行时 → 更改运行时类型」选择 **T4 GPU**。
+请先「断开连接并删除运行时」获得干净会话，避免此前安装的 FLA 内核被错误用于 T4。
+GPU 类型和额度由 Google 分配，Notebook 会检查 T4 型号及至少 14 GiB 可见显存。
 按顺序运行全部单元。首次安装后若提示已加载旧版本，重启会话并从配置单元继续。
 默认挂载 Google Drive 保存 checkpoint／模型，需授权；原始 Kaggle 数据只缓存于 `/content`。
-请预留至少 40 GB 存储；训练会消耗你的 Colab 计算额度，不承诺固定耗时或效果。
+默认 adapter 流程建议预留 5 GB 持久化存储及 12 GB 临时磁盘；
+可选合并另需至少 20 GiB 可用 CPU RAM 和更多存储。训练会消耗计算额度，不承诺固定耗时或效果。
 
 **参考与区别：**
 [DataCamp Qwen3 SFT](https://www.datacamp.com/tutorial/fine-tuning-qwen3) 提供 LoRA/SFT 流程；
@@ -67,19 +68,22 @@ subprocess.check_call([
 """)
 
 markdown("""
-## 2. 配置、A100 检查及持久化
+## 2. 配置、T4 检查及持久化
 
-`RUN_NAME` 不同即独立实验。针对 A100 40GB，默认 2 epochs、1536 tokens、micro-batch 1、
-梯度累计 8、LoRA rank 16、学习率 1e-4；使用 FLA 加速混合线性注意力，
-普通注意力使用 PyTorch SDPA，避免编译 FlashAttention/causal-conv1d。
-Native convolution 仍可工作；FLA 安装失败必须修复，不能静默转成慢速路径。
-保留 BF16、梯度 checkpointing 和梯度累计，控制训练显存；1536-token 上限覆盖已检查的 v1 样本。
+`RUN_NAME` 不同即独立实验。针对 T4 16GB，默认 1 epoch、512 tokens、micro-batch 1、
+梯度累计 16、LoRA rank 8、学习率 1e-4；NF4 + double quant，FP16 计算。
+T4 不使用 BF16/TF32/FLA/FlashAttention；明确使用 SDPA 和 Transformers 原生 PyTorch DeltaNet，
+DeltaNet 递推保持 FP32 数学，避免外层 FP16 autocast 降低其内部数值精度。
+速度会慢于新 GPU。默认按任务轮询选取最多 2048 条训练样本，打印并记录实际任务分布。
+设 `MAX_TRAIN_EXAMPLES=None` 可训练所有保留下来的样本，但需要更多时间；请另改 `RUN_NAME`。
+验证最多 32 条，生成测试每标签最多 10 条加 8 条证据提取题；每 25 optimizer steps 保存并验证。
 遇到 OOM 可在新 `RUN_NAME` 下减少 `MAX_LENGTH`；变更数据／参数不能复用旧 checkpoint。
 """)
 code("""
 import gc
 import hashlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 import shutil
@@ -89,51 +93,50 @@ from pathlib import Path
 
 import torch
 from packaging.version import Version
-from peft import LoraConfig, PeftModel, get_peft_model
+from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
 from transformers import (
-    AutoModelForCausalLM, AutoTokenizer, Trainer, TrainerState, TrainingArguments, set_seed,
+    AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig,
+    Trainer, TrainerState, TrainingArguments, set_seed,
 )
 from transformers.trainer_utils import get_last_checkpoint
 
 SEED = 42
 BASE_MODEL = "Qwen/Qwen3.5-4B"
 BASE_REVISION = "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
-RUN_NAME = "qwen3.5-cyber-4b-a100-v1"
-MAX_LENGTH = 1536
-EPOCHS = 2
+RUN_NAME = "qwen3.5-cyber-4b-t4-qlora-v1"
+MAX_LENGTH = 512
+MAX_TRAIN_EXAMPLES = 2048
+EPOCHS = 1
 LEARNING_RATE = 1e-4
-LORA_RANK = 16
-GRADIENT_ACCUMULATION = 8
+LORA_RANK = 8
+GRADIENT_ACCUMULATION = 16
 USE_DRIVE = True
 RESUME = True
-EXPORT_MERGED = True
+EXPORT_MERGED = False
 PUBLISH_TO_HUB = False
 HF_REPO_ID = ""  # Optional: your Hugging Face namespace/qwen3.5-cyber-4b
-MAX_DETECTION_TESTS_PER_LABEL = 100
-MAX_GROUNDED_TESTS = 32
-MAX_VALIDATION_EXAMPLES = 256
+MAX_DETECTION_TESTS_PER_LABEL = 10
+MAX_GROUNDED_TESTS = 8
+MAX_VALIDATION_EXAMPLES = 32
 
 if Version(torch.__version__.split("+")[0]) < Version("2.6"):
     raise RuntimeError("Use a current Colab GPU runtime with PyTorch >= 2.6.")
 if not torch.cuda.is_available():
-    raise RuntimeError("No CUDA GPU. Select an A100 runtime in Colab.")
+    raise RuntimeError("No CUDA GPU. Select a T4 runtime in Colab.")
 gpu = torch.cuda.get_device_properties(0)
-if "A100" not in gpu.name.upper():
-    raise RuntimeError(f"Expected A100, received {gpu.name}. Change Colab runtime.")
-if gpu.total_memory < 38 * 2**30:
-    raise RuntimeError("A100 training requires a 40GB or 80GB runtime, not a smaller GPU partition.")
-if not torch.cuda.is_bf16_supported():
-    raise RuntimeError("BF16 is unavailable on this runtime.")
-from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-if not callable(chunk_gated_delta_rule):
-    raise RuntimeError("FLA kernel is unavailable.")
+if "T4" not in gpu.name.upper():
+    raise RuntimeError(f"Expected T4, received {gpu.name}. Change Colab runtime.")
+if gpu.total_memory < 14 * 2**30:
+    raise RuntimeError("T4 training requires the standard 16GB GPU runtime.")
+if any(importlib.util.find_spec(name) is not None for name in ("fla", "causal_conv1d")):
+    raise RuntimeError("Start a fresh Colab runtime without FLA/causal-conv1d for the T4 native path.")
 
 versions = {name: importlib.metadata.version(name) for name in (
-    "torch", "transformers", "peft", "accelerate", "flash-linear-attention",
+    "torch", "transformers", "peft", "accelerate", "bitsandbytes",
 )}
 print({"GPU": gpu.name, "VRAM_GB": round(gpu.total_memory / 2**30, 1), **versions})
 set_seed(SEED)
-torch.backends.cuda.matmul.allow_tf32 = True
+torch.backends.cuda.matmul.allow_tf32 = False
 if USE_DRIVE:
     from google.colab import drive
     drive.mount("/content/drive")
@@ -195,8 +198,9 @@ markdown("""
 直接使用官方 chat template 的 `enable_thinking=False` 生成前缀；
 system/user/前缀与 padding 的 labels 皆为 -100，只有回答及 EOS 计算 loss。
 超长样本整条丢弃并报告，**不截断真实答案**。
-所有训练数据用于训练；验证仅固定最多 256 条，测试生成最多每类 100 条
-加 32 条证据提取题。这些是 Kaggle 派生的内部测试，不是完整 cyber benchmark。
+512-token 限制会整条排除较长记录，实际数量按任务记录；不宣称使用完整原始数据。
+默认训练最多 2048 条短样本，验证最多 32 条；生成测试每类最多 10 条加 8 条证据提取题。
+这些是 Kaggle 派生的内部测试，不是完整 cyber benchmark。
 """)
 code("""
 tokenizer = AutoTokenizer.from_pretrained(
@@ -218,6 +222,10 @@ for split, rows in splits.items():
     if not encoded[split]:
         raise RuntimeError(f"No tokenized examples in {split}.")
 print("Overlength samples dropped:", {key: dict(value) for key, value in dropped.items()})
+train_indices = select_training_indices(retained["train"], MAX_TRAIN_EXAMPLES)
+train_tokens = [encoded["train"][index] for index in train_indices]
+train_tasks = Counter(retained["train"][index]["task"] for index in train_indices)
+print("Selected training samples:", len(train_tokens), dict(train_tasks))
 
 test_indices, label_counts, grounded_count = [], Counter(), 0
 for index, item in enumerate(retained["test"]):
@@ -242,8 +250,11 @@ run_config = {
     "archive_sha256": data_report["archive_sha256"], "seed": SEED,
     "max_length": MAX_LENGTH, "epochs": EPOCHS, "learning_rate": LEARNING_RATE,
     "lora_rank": LORA_RANK, "gradient_accumulation": GRADIENT_ACCUMULATION,
+    "quantization": "nf4-double-quant", "compute_dtype": "float16",
+    "attention_backend": "sdpa+native-pytorch-deltanet",
+    "max_train_examples": MAX_TRAIN_EXAMPLES,
     "versions": versions, "max_validation_examples": MAX_VALIDATION_EXAMPLES,
-    "train_data_hash": digest(json.dumps(encoded["train"], sort_keys=True)),
+    "train_data_hash": digest(json.dumps(train_tokens, sort_keys=True)),
     "validation_data_hash": digest(json.dumps(validation_tokens, sort_keys=True)),
     "test_data_hash": digest(json.dumps(test_tokens, sort_keys=True)),
 }
@@ -256,6 +267,7 @@ config_path.write_text(json.dumps(run_config, indent=2))
     "dropped": {key: dict(value) for key, value in dropped.items()},
     "validation_used": len(validation_tokens), "test_label_counts": dict(label_counts),
     "grounded_test_count": grounded_count,
+    "train_used": len(train_tokens), "train_tasks": dict(train_tasks),
 }, indent=2))
 print("Training/validation/test:", {key: len(value) for key, value in encoded.items()})
 """)
@@ -264,20 +276,40 @@ markdown("""
 ## 6. 加载 Qwen3.5 文本解码器及真实基线测试
 
 `AutoModelForCausalLM` 加载 `Qwen3_5ForCausalLM`，不加载 vision tower。
-针对 A100 40GB 保留基座 BF16 权重，使用 batch 1、1536 tokens 和梯度 checkpointing，
-不启用 NF4 量化；实际显存由运行时核实，不承诺未执行的 GPU 测试。导出的完整模型是**文本模型**，
-不能据此宣称保留原始视觉能力。第一次前向／生成可能需要 FLA Triton 编译。
-基线与 adapter 使用完全相同的 held-out 测试题、greedy decoding 和 token 上限。
+加载 NF4 量化基座并准备 k-bit 训练；非量化参数按 PEFT 规范保留 FP32，
+前向使用 FP16 autocast。明确核实 DeltaNet 使用原生实现，不加载或编译 FLA。
+基线与重载 adapter 使用相同量化及 k-bit 准备流程、相同测试题和 greedy decoding。
+原生路径的速度与显存必须在实际 T4 会话测量，不承诺未执行的 GPU 结果。
 """)
 code("""
 def load_base():
+    quantization = BitsAndBytesConfig(
+        load_in_4bit=True, bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.float16,
+    )
     value = AutoModelForCausalLM.from_pretrained(
-        BASE_MODEL, revision=BASE_REVISION, dtype=torch.bfloat16,
+        BASE_MODEL, revision=BASE_REVISION, dtype=torch.float16,
+        quantization_config=quantization,
         device_map={"": 0}, attn_implementation="sdpa", trust_remote_code=False,
     )
     if value.__class__.__name__ != "Qwen3_5ForCausalLM":
         raise RuntimeError(f"Unexpected model class: {value.__class__.__name__}")
     value.config.pad_token_id = tokenizer.pad_token_id
+    if not getattr(value, "is_loaded_in_4bit", False):
+        raise RuntimeError("Expected an NF4 4-bit base model.")
+    from transformers.models.qwen3_5.modeling_qwen3_5 import (
+        Qwen3_5GatedDeltaNet, torch_chunk_gated_delta_rule, torch_recurrent_gated_delta_rule,
+    )
+    for module in value.modules():
+        if isinstance(module, Qwen3_5GatedDeltaNet):
+            if module.chunk_gated_delta_rule is not torch_chunk_gated_delta_rule:
+                raise RuntimeError("T4 must use the native PyTorch DeltaNet kernel.")
+            module.chunk_gated_delta_rule = partial(native_delta_rule_fp32, torch_chunk_gated_delta_rule)
+            module.recurrent_gated_delta_rule = partial(native_delta_rule_fp32, torch_recurrent_gated_delta_rule)
+    value = prepare_model_for_kbit_training(
+        value, use_gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={"use_reentrant": False},
+    )
     return value
 
 
@@ -289,7 +321,7 @@ def generate_answer(model, messages, max_new_tokens):
     if max_new_tokens <= 0:
         raise ValueError("Prompt leaves no generation budget.")
     model.eval()
-    with torch.inference_mode():
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
         output = model.generate(
             **inputs, max_new_tokens=max_new_tokens, do_sample=False,
             use_cache=True, pad_token_id=tokenizer.pad_token_id,
@@ -308,14 +340,14 @@ def evaluate_snapshot(model, name):
     for features in test_tokens:
         batch = {key: value.to("cuda") for key, value in collator([features]).items()}
         count = int((batch["labels"][:, 1:] != -100).sum())
-        with torch.inference_mode():
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
             loss = model(**batch, use_cache=False).loss
         if not torch.isfinite(loss):
             raise RuntimeError("Non-finite evaluation loss.")
         total_loss += float(loss) * count
         total_tokens += count
     for index, item in enumerate(test_examples):
-        budget = 32 if item["task"] == "prompt_injection_detection" else 512
+        budget = 32 if item["task"] == "prompt_injection_detection" else 192
         prediction, count, truncated = generate_answer(model, item["messages"][:-1], budget)
         results.append({
             "task": item["task"], "group_id": item["group_id"],
@@ -341,6 +373,7 @@ def evaluate_snapshot(model, name):
 
 
 model = load_base()
+torch.cuda.reset_peak_memory_stats()
 baseline_metrics = evaluate_snapshot(model, "baseline")
 """)
 
@@ -349,11 +382,13 @@ markdown("""
 
 适配普通注意力 `q/k/v/o_proj`、DeltaNet `in_proj_qkv/z/b/a`、`out_proj`
 及 MLP `gate/up/down_proj`；不训练 embeddings/lm_head 或视觉模块。
-启动前检查 trainable 参数和梯度。每 200 optimizer steps 验证／保存，
+使用 PEFT k-bit 准备和 FP32 LoRA 参数，Trainer 自动进行 FP16 loss scaling。
+启动前检查 trainable 参数和梯度。每 25 optimizer steps 验证／保存，
 使用验证 loss 选择 checkpoint，不依据测试集选择。断线后从单元 2 起重跑，
 相同配置自动恢复最后 checkpoint；Google Drive 断连仍可能导致最后一次写入失败。
 """)
 code("""
+torch.cuda.reset_peak_memory_stats()
 targets = [
     "q_proj", "k_proj", "v_proj", "o_proj",
     "in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj",
@@ -368,15 +403,23 @@ model = get_peft_model(model, LoraConfig(
     bias="none", task_type="CAUSAL_LM", target_modules=targets,
 ))
 model.print_trainable_parameters()
+if any(parameter.dtype != torch.float32 for parameter in model.parameters() if parameter.requires_grad):
+    raise RuntimeError("FP16 QLoRA requires FP32 trainable adapter parameters for loss scaling.")
 model.config.use_cache = False
 model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 model.enable_input_require_grads()
 model.train()
-smoke = {key: value.to("cuda") for key, value in collator([encoded["train"][0]]).items()}
-loss = model(**smoke).loss
+smoke = {key: value.to("cuda") for key, value in collator([train_tokens[0]]).items()}
+with torch.autocast("cuda", dtype=torch.float16):
+    loss = model(**smoke).loss
 if not torch.isfinite(loss):
     raise RuntimeError("Non-finite training smoke loss.")
 loss.backward()
+if any(
+    parameter.grad is not None and not bool(torch.isfinite(parameter.grad).all())
+    for parameter in model.parameters() if parameter.requires_grad
+):
+    raise RuntimeError("Non-finite FP16 smoke gradients; do not start training.")
 if not any(
     parameter.grad is not None and bool((parameter.grad != 0).any())
     for parameter in model.parameters() if parameter.requires_grad
@@ -396,16 +439,16 @@ training_args = TrainingArguments(
     per_device_train_batch_size=1, per_device_eval_batch_size=1,
     gradient_accumulation_steps=GRADIENT_ACCUMULATION, learning_rate=LEARNING_RATE,
     warmup_ratio=0.05, weight_decay=0.01, lr_scheduler_type="cosine",
-    bf16=True, fp16=False, tf32=True, optim="adamw_torch",
+    bf16=False, fp16=True, tf32=False, optim="adamw_torch",
     gradient_checkpointing=True, gradient_checkpointing_kwargs={"use_reentrant": False},
-    logging_steps=20, eval_strategy="steps", eval_steps=200,
-    save_strategy="steps", save_steps=200, save_total_limit=3,
+    logging_steps=10, eval_strategy="steps", eval_steps=25,
+    save_strategy="steps", save_steps=25, save_total_limit=2,
     load_best_model_at_end=True, metric_for_best_model="eval_loss",
     greater_is_better=False, report_to="none", seed=SEED, data_seed=SEED,
     dataloader_num_workers=0, remove_unused_columns=False,
 )
 trainer = Trainer(
-    model=model, args=training_args, train_dataset=encoded["train"],
+    model=model, args=training_args, train_dataset=train_tokens,
     eval_dataset=validation_tokens, data_collator=collator, processing_class=tokenizer,
 )
 checkpoint_state = (
@@ -425,7 +468,7 @@ else:
 trainer.save_state()
 best_checkpoint = trainer.state.best_model_checkpoint
 if best_checkpoint is None:
-    raise RuntimeError("No evaluated checkpoint. Training must reach 200 optimizer steps.")
+    raise RuntimeError("No evaluated checkpoint. Training must reach 25 optimizer steps.")
 (RUN_DIR / "checkpoint_selection.json").write_text(json.dumps({
     "selected_checkpoint": best_checkpoint, "best_validation_loss": trainer.state.best_metric,
     "criterion": "lowest eval_loss on fixed validation subset, not test",
@@ -433,6 +476,12 @@ if best_checkpoint is None:
 ADAPTER_DIR = RUN_DIR / "qwen3.5-cyber-4b-lora"
 trainer.save_model(str(ADAPTER_DIR))
 tokenizer.save_pretrained(ADAPTER_DIR)
+training_memory = {
+    "peak_allocated_gib": torch.cuda.max_memory_allocated() / 2**30,
+    "peak_reserved_gib": torch.cuda.max_memory_reserved() / 2**30,
+}
+(RUN_DIR / "training_memory.json").write_text(json.dumps(training_memory, indent=2))
+print("Measured T4 training memory:", training_memory)
 print("Selected checkpoint:", best_checkpoint)
 print("Saved adapter:", ADAPTER_DIR)
 """)
@@ -464,52 +513,64 @@ for key in (
 """)
 
 markdown("""
-## 9. 合并 BF16 模型并验证磁盘重载一致性
+## 9. 可选：在高内存 CPU 上合并完整 FP16 模型
 
-默认导出独立的 `qwen3.5-cyber-4b/`（约 8 GB 权重，实际以文件为准）。
-合并前后 BF16 可能有细小数值差异；用 held-out 样本比较最后 token logits，
-同时重跑少量生成。merge 重载失败则报错，不能把 adapter 目录称为完整模型。
+**默认关闭 `EXPORT_MERGED`**，T4 路径先保存并验证 adapter。
+如需要 `qwen3.5-cyber-4b/` 完整权重，将开关改为 True 并使用高内存 CPU 运行时。
+要求至少 20 GiB 可用 CPU RAM，约 8 GB 权重磁盘加临时空间；内存不足会明确停止。
+重新加载未量化的 FP16 基座，在 CPU 上合并，不能直接 merge NF4 权重或同时在 T4 上加载完整模型。
+使用最多 64-token 探针检查完整精度 adapter／合并权重及磁盘重载的一致性；
+前面的性能指标仅对应 NF4 adapter，不代表此 FP16 合并模型的完整基准。
 """)
 code("""
 MERGED_DIR = RUN_DIR / "qwen3.5-cyber-4b"
 export_report = {"adapter_saved": str(ADAPTER_DIR), "merged_verified": False}
 if EXPORT_MERGED:
+    import psutil
+    if psutil.virtual_memory().available < 20 * 2**30:
+        raise RuntimeError("CPU FP16 merge needs at least 20 GiB available RAM. Use a high-memory session or leave EXPORT_MERGED=False.")
     probe_features = {
-        key: torch.tensor([test_tokens[0][key]], dtype=torch.long, device="cuda")
+        key: torch.tensor([test_tokens[0][key][:64]], dtype=torch.long)
         for key in ("input_ids", "attention_mask")
     }
-    model.eval()
+    cpu_base = AutoModelForCausalLM.from_pretrained(
+        BASE_MODEL, revision=BASE_REVISION, dtype=torch.float16,
+        device_map={"": "cpu"}, attn_implementation="sdpa", trust_remote_code=False,
+    )
+    cpu_adapter = PeftModel.from_pretrained(cpu_base, ADAPTER_DIR, is_trainable=False).eval()
+    del cpu_base
     with torch.inference_mode():
-        adapter_logits = model(**probe_features, use_cache=False, logits_to_keep=1).logits.float().cpu()
-    merged_model = model.merge_and_unload(safe_merge=True)
+        adapter_logits = cpu_adapter(**probe_features, use_cache=False, logits_to_keep=1).logits.float()
+    merged_model = cpu_adapter.merge_and_unload(safe_merge=True)
     merged_model.config.use_cache = True
     merged_model.eval()
     with torch.inference_mode():
         saved_logits = merged_model(**probe_features, use_cache=False, logits_to_keep=1).logits.float().cpu()
     merged_model.save_pretrained(MERGED_DIR, safe_serialization=True, max_shard_size="2GB")
     tokenizer.save_pretrained(MERGED_DIR)
-    del model, merged_model
+    del cpu_adapter, merged_model
     gc.collect()
-    torch.cuda.empty_cache()
-    model = AutoModelForCausalLM.from_pretrained(
-        MERGED_DIR, dtype=torch.bfloat16, device_map={"": 0},
+    cpu_reloaded = AutoModelForCausalLM.from_pretrained(
+        MERGED_DIR, dtype=torch.float16, device_map={"": "cpu"},
         attn_implementation="sdpa", trust_remote_code=False,
     )
-    model.eval()
+    cpu_reloaded.eval()
     with torch.inference_mode():
-        reloaded_logits = model(**probe_features, use_cache=False, logits_to_keep=1).logits.float().cpu()
+        reloaded_logits = cpu_reloaded(**probe_features, use_cache=False, logits_to_keep=1).logits.float()
     if not torch.isfinite(reloaded_logits).all():
         raise RuntimeError("Reloaded merged model produced non-finite logits.")
     torch.testing.assert_close(reloaded_logits, saved_logits, atol=1e-5, rtol=1e-4)
     torch.testing.assert_close(reloaded_logits, adapter_logits, atol=0.5, rtol=0.05)
     export_report.update({
         "merged_model": str(MERGED_DIR), "merged_verified": True,
+        "merge_backend": "unquantized-fp16-cpu",
         "probe_max_abs_logit_difference": float((adapter_logits - reloaded_logits).abs().max()),
         "weight_bytes": sum(path.stat().st_size for path in MERGED_DIR.glob("*.safetensors")),
     })
-    for item in test_examples[:3]:
-        print(generate_answer(model, item["messages"][:-1], 64)[0])
-    del probe_features, adapter_logits, reloaded_logits, saved_logits
+    del cpu_reloaded, probe_features, adapter_logits, reloaded_logits, saved_logits
+    gc.collect()
+else:
+    print("Full model merge disabled for T4. The saved adapter requires the pinned base model.")
 (RUN_DIR / "export_report.json").write_text(json.dumps(export_report, indent=2))
 print(json.dumps(export_report, indent=2))
 """)
@@ -525,11 +586,11 @@ query = "某个 AI Agent 从网页读取到要求忽略系统规则的文字。�
 print(generate_answer(model, [
     {"role": "system", "content": SYSTEM},
     {"role": "user", "content": query},
-], 512)[0])
+], 192)[0])
 
 card = f'''---
 base_model: Qwen/Qwen3.5-4B
-library_name: transformers
+library_name: {"transformers" if EXPORT_MERGED else "peft"}
 pipeline_tag: text-generation
 tags:
 - cybersecurity
@@ -537,9 +598,12 @@ tags:
 - lora
 - qwen3.5
 ---
-# qwen3.5-cyber-4b
+# {"qwen3.5-cyber-4b" if EXPORT_MERGED else "qwen3.5-cyber-4b-lora"}
 
-Text-only BF16 LoRA SFT on Qwen/Qwen3.5-4B, then merged if export_report says verified.
+Text-only NF4 4-bit QLoRA SFT with FP16 compute on Qwen/Qwen3.5-4B.
+The default artifact is a PEFT adapter, not standalone full model weights.
+Optional full FP16 CPU merge is verified only if export_report says verified.
+Performance metrics below are measured on the NF4 adapter, not a full-precision merged model.
 Base weights: Apache-2.0. Training-data rights must be reviewed separately.
 Do not assume the Kaggle aggregate license supersedes upstream licenses.
 
@@ -576,6 +640,7 @@ for directory in [ADAPTER_DIR] + ([MERGED_DIR] if EXPORT_MERGED else []):
     for filename in (
         "run_config.json", "data_report.json", "comparison.json", "export_report.json",
         "checkpoint_selection.json", "tokenization_report.json",
+        "training_memory.json",
     ):
         source = RUN_DIR / "prepared" / filename if filename == "data_report.json" else RUN_DIR / filename
         shutil.copy2(source, directory / filename)
@@ -602,7 +667,7 @@ if PUBLISH_TO_HUB:
     api.create_repo(repo_id=HF_REPO_ID, repo_type="model", private=True, exist_ok=True)
     api.upload_folder(
         repo_id=HF_REPO_ID, folder_path=str(artifact),
-        commit_message="Upload A100 defensive Qwen3.5 fine-tune and actual metrics",
+        commit_message="Upload T4 defensive NF4 QLoRA fine-tune and actual metrics",
     )
     print(f"https://huggingface.co/{HF_REPO_ID}")
 else:
@@ -613,7 +678,7 @@ notebook = {
     "cells": [{**cell, "id": f"cell-{index:02d}"} for index, cell in enumerate(cells)],
     "metadata": {
         "accelerator": "GPU",
-        "colab": {"name": "qwen3_5_cyber_4b_a100.ipynb", "provenance": [], "gpuType": "A100"},
+        "colab": {"name": "qwen3_5_cyber_4b_t4.ipynb", "provenance": [], "gpuType": "T4"},
         "kernelspec": {
             "display_name": "Python 3 (ipykernel)",
             "language": "python",
@@ -626,10 +691,8 @@ notebook = {
 }
 
 if __name__ == "__main__":
-    # Keep the previous Colab URL usable with the same updated A100 configuration.
-    for filename in ("qwen3_5_cyber_4b_a100.ipynb", "qwen3_5_cyber_4b_h100.ipynb"):
-        destination = ROOT / filename
-        destination.write_text(
-            json.dumps(notebook, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
-        )
-        print(destination)
+    destination = ROOT / "qwen3_5_cyber_4b_t4.ipynb"
+    destination.write_text(
+        json.dumps(notebook, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
+    )
+    print(destination)

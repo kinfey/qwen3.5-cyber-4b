@@ -26,7 +26,13 @@ from cyber_data import (
     prepare_archive,
     save_splits,
 )
-from cyber_training import collate_examples, encode_example, generation_metrics
+from cyber_training import (
+    collate_examples,
+    encode_example,
+    generation_metrics,
+    native_delta_rule_fp32,
+    select_training_indices,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 REVISION = "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
@@ -143,6 +149,47 @@ class TrainingTests(unittest.TestCase):
         batch = collate_examples([longer, shorter], self.tokenizer.pad_token_id)
         self.assertEqual(int(batch["labels"][1, len(shorter["labels"])]), -100)
         self.assertEqual(int(batch["attention_mask"][1, len(shorter["labels"])]), 0)
+
+    def test_t4_sample_cap_keeps_task_diversity_without_duplicates(self):
+        examples = [{"task": "detection"}] * 6 + [{"task": "triage"}] * 3 + [{"task": "defense"}]
+        indices = select_training_indices(examples, 5)
+        self.assertEqual(len(indices), 5)
+        self.assertEqual(len(set(indices)), 5)
+        self.assertEqual(
+            {examples[index]["task"] for index in indices}, {"detection", "triage", "defense"}
+        )
+        self.assertEqual(select_training_indices(examples, None), list(range(10)))
+        self.assertEqual(len(select_training_indices(examples, 20)), 10)
+        for invalid in (0, -1, True, 2.5):
+            with self.subTest(limit=invalid), self.assertRaises(ValueError):
+                select_training_indices(examples, invalid)
+
+    def test_native_delta_recurrence_retains_fp32_math_under_fp16_autocast(self):
+        from transformers.models.qwen3_5.modeling_qwen3_5 import torch_chunk_gated_delta_rule
+
+        torch.manual_seed(42)
+        query = torch.rand(1, 8, 2, 4, dtype=torch.float16, requires_grad=True)
+        key = torch.rand_like(query)
+        value = torch.rand_like(query)
+        arguments = {
+            "g": -torch.rand(1, 8, 2) * 0.01,
+            "beta": torch.rand(1, 8, 2, dtype=torch.float16),
+            "output_final_state": True,
+            "use_qk_l2norm_in_kernel": True,
+        }
+        reference, _ = torch_chunk_gated_delta_rule(query, key, value, **arguments)
+        with torch.autocast("cpu", dtype=torch.float16):
+            output, state = native_delta_rule_fp32(
+                torch_chunk_gated_delta_rule,
+                query,
+                key,
+                value,
+                **arguments,
+            )
+        torch.testing.assert_close(output, reference)
+        self.assertEqual(state.dtype, torch.float32)
+        output.float().square().mean().backward()
+        self.assertTrue(torch.isfinite(query.grad).all())
 
     def test_tiny_qwen35_lora_backward_save_reload_merge(self):
         torch.manual_seed(42)
@@ -307,8 +354,8 @@ class MetricTests(unittest.TestCase):
 
 
 class NotebookTests(unittest.TestCase):
-    def test_a100_runtime_accepts_40gb_and_80gb_but_rejects_small_partitions(self):
-        notebook = nbformat.read(ROOT / "qwen3_5_cyber_4b_a100.ipynb", as_version=4)
+    def test_t4_runtime_accepts_16gb_without_bf16(self):
+        notebook = nbformat.read(ROOT / "qwen3_5_cyber_4b_t4.ipynb", as_version=4)
         configuration = next(
             cell.source
             for cell in notebook.cells
@@ -326,14 +373,14 @@ class NotebookTests(unittest.TestCase):
                 checks.append(statement)
         runtime_checks = compile(ast.Module(body=checks, type_ignores=[]), "<gpu-checks>", "exec")
         for name, memory, accepted in (
-            ("NVIDIA A100-SXM4-40GB", 40, True),
-            ("NVIDIA A100-SXM4-80GB", 80, True),
-            ("NVIDIA A100-SXM4-40GB MIG 2g.20gb", 20, False),
-            ("Tesla T4", 16, False),
+            ("Tesla T4", 16, True),
+            ("NVIDIA T4", 15, True),
+            ("Tesla T4", 8, False),
+            ("NVIDIA A100-SXM4-40GB", 40, False),
         ):
             cuda = SimpleNamespace(
                 is_available=lambda: True,
-                is_bf16_supported=lambda: True,
+                is_bf16_supported=lambda: False,
                 get_device_properties=lambda _: SimpleNamespace(
                     name=name,
                     total_memory=memory * 2**30,
@@ -347,7 +394,7 @@ class NotebookTests(unittest.TestCase):
                         exec(runtime_checks, {"torch": SimpleNamespace(cuda=cuda)})
 
     def test_notebook_schema_code_and_embedded_sources(self):
-        notebook = nbformat.read(ROOT / "qwen3_5_cyber_4b_a100.ipynb", as_version=4)
+        notebook = nbformat.read(ROOT / "qwen3_5_cyber_4b_t4.ipynb", as_version=4)
         nbformat.validate(notebook)
         sources = [cell.source for cell in notebook.cells if cell.cell_type == "code"]
         for source in sources:
@@ -361,8 +408,6 @@ class NotebookTests(unittest.TestCase):
         self.assertTrue(
             all(not cell.outputs for cell in notebook.cells if cell.cell_type == "code")
         )
-        legacy = nbformat.read(ROOT / "qwen3_5_cyber_4b_h100.ipynb", as_version=4)
-        self.assertEqual(notebook, legacy)
 
 
 if __name__ == "__main__":

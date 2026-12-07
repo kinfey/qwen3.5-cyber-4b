@@ -3,6 +3,33 @@
 import json
 import math
 from collections import Counter
+from itertools import zip_longest
+
+
+def select_training_indices(examples, limit):
+    if limit is None:
+        return list(range(len(examples)))
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError("Training sample limit must be a positive integer or None.")
+    tasks = {}
+    for index, item in enumerate(examples):
+        tasks.setdefault(item["task"], []).append(index)
+    selected = []
+    for group in zip_longest(*tasks.values()):
+        for index in group:
+            if index is not None:
+                selected.append(index)
+                if len(selected) == limit:
+                    return selected
+    return selected
+
+
+def native_delta_rule_fp32(function, query, *args, **kwargs):
+    import torch
+
+    # Preserve the native recurrence's FP32 math even inside FP16 training autocast.
+    with torch.autocast(query.device.type, enabled=False):
+        return function(query, *args, **kwargs)
 
 
 def render_prompt(tokenizer, messages):

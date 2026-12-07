@@ -1,20 +1,24 @@
 # Qwen3.5-Cyber-4B
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/kinfey/qwen3.5-cyber-4b/blob/main/qwen3_5_cyber_4b_a100.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/kinfey/qwen3.5-cyber-4b/blob/main/qwen3_5_cyber_4b_t4.ipynb)
 
-使用 [Kaggle AI Agent Cybersecurity Dataset 2026](https://www.kaggle.com/datasets/chuneeb/ai-agent-cybersecurity-dataset-2026/data)，在 Google Colab **A100 40GB / 80GB** 上对 `Qwen/Qwen3.5-4B` 做文本 BF16 LoRA SFT，导出 adapter 与完整合并文本模型 `qwen3.5-cyber-4b`。
+使用 [Kaggle AI Agent Cybersecurity Dataset 2026](https://www.kaggle.com/datasets/chuneeb/ai-agent-cybersecurity-dataset-2026/data)，在 Google Colab **T4 16GB** 上对 `Qwen/Qwen3.5-4B` 做文本 **NF4 4-bit QLoRA + FP16 SFT**。默认保存 `qwen3.5-cyber-4b-lora` adapter；完整 `qwen3.5-cyber-4b` FP16 权重另在高内存 CPU 上可选合并。
 
 **这是训练工程，不是已经训练好的模型。** 仓库不包含权重或虚构指标；你在 Colab 运行完成后，Notebook 会保存真实训练结果、重载测试和模型权重。
 
 ## Colab 使用
 
-1. 点击上方按钮，在「运行时 → 更改运行时类型」选择 **A100 GPU**，建议高内存。支持 `NVIDIA A100-SXM4-40GB` 及 A100 80GB，检查至少 38 GiB 可见显存；A100 是否可用取决于 Google 账户、计划、区域及额度。
-2. 顺序运行全部单元；授权 Google Drive 挂载。默认保存至 `MyDrive/cyber-models/qwen3.5-cyber-4b-a100-v1/`，建议至少预留 40 GB。安装依赖若遇到已加载旧版本，重启会话后从配置单元继续。
-3. 训练后查看 `comparison.json`、`checkpoint_selection.json`、`export_report.json`；权重位于 `qwen3.5-cyber-4b/`，adapter 位于 `qwen3.5-cyber-4b-lora/`。只有合并模型重载校验通过，`merged_verified` 才为 `true`。
+1. 点击上方 **T4 新链接**，先「断开连接并删除运行时」获得干净会话，再选择 **T4 GPU**。不要使用之前安装了 FLA 的 A100 会话；Notebook 会检查 T4 和至少 14 GiB 可见显存。
+2. 顺序运行全部单元；授权 Google Drive 挂载。默认保存至 `MyDrive/cyber-models/qwen3.5-cyber-4b-t4-qlora-v1/`，建议预留 5 GB 持久化存储及 12 GB 临时磁盘。安装依赖若遇到已加载旧版本，重启会话后从配置单元继续。
+3. 训练后查看 `comparison.json`、`checkpoint_selection.json`、`export_report.json`；adapter 位于 `qwen3.5-cyber-4b-lora/`。默认 `EXPORT_MERGED=False`，不会把 adapter 目录称为完整模型。
 
-针对 A100 40GB，默认 2 epochs、**1536 tokens**、micro-batch 1、梯度累计 8、LoRA rank 16、学习率 1e-4，保留 BF16、梯度 checkpointing、SDPA + FLA 以控制显存。不需要 NF4/bitsandbytes，也不是全参数微调。1536 tokens 覆盖已检查的 v1 样本；超长样本整条丢弃并记录，不截断回答。实际 A100 训练显存和效果仍需在 Colab 执行验证。
+针对 T4 16GB，使用 NF4 + double quant、**FP16**、**512 tokens**、micro-batch 1、梯度累计 16、LoRA rank 8、学习率 1e-4 和梯度 checkpointing。禁用 BF16/TF32，不安装 FLA/FlashAttention/causal-conv1d；明确使用 SDPA 和 Transformers 原生 PyTorch DeltaNet，递推内部保持 FP32 数学。原生路径较慢，实际 T4 显存、吞吐和训练效果仍需在 Colab 验证；运行后 `training_memory.json` 会记录真实训练显存峰值。
 
-请从上方新链接重新打开 Notebook，避免继续执行已缓存的旧 GPU 检查单元。旧文件名入口也已同步为 A100 配置，保留以兼容之前的 Colab 链接；新的运行目录不复用此前不同配置的 checkpoint。
+默认先按任务轮询选取最多 **2048 条短样本、训练 1 epoch**，每 25 optimizer steps 验证／保存。长于 512 tokens 的记录整条丢弃并按任务报告，不截断真实回答；不宣称使用完整原始数据。`MAX_TRAIN_EXAMPLES=None` 可训练所有保留样本，但需要更多时间；改变此选项必须更改 `RUN_NAME`。
+
+默认验证最多 32 条，生成测试每标签最多 10 条提示注入题加 8 条证据提取题，以降低首次运行开销。完整合并需 `EXPORT_MERGED=True`、至少 **20 GiB 可用 CPU RAM** 和约 8 GB 权重存储加临时空间；重新加载未量化基座在 CPU 上合并，绝不在 T4 上直接合并 NF4 权重。合并模型仅做短探针一致性检查，前面的性能指标对应 NF4 adapter。
+
+旧 [A100 Notebook](https://colab.research.google.com/github/kinfey/qwen3.5-cyber-4b/blob/main/qwen3_5_cyber_4b_a100.ipynb) 保留其原配置；T4 请使用上方新链接。旧会话的运行输出及本地 IDE 设置不被覆盖，新运行目录不复用此前不同配置的 checkpoint。
 
 断线后按同样配置从 Notebook 配置单元起重跑，自动恢复最新 checkpoint。数据、依赖或训练参数变化时必须更改 `RUN_NAME`。Google Drive 不保证写入过程不被断线打断。
 
@@ -26,7 +30,7 @@
 
 规范化文本去重、冲突标签删除，以及 CVE／共享实体连通分组后固定 80/10/10 切分，避免同一实体跨集合；不保证消除语义近重复。排除 master 重复表、enriched CVE 中可疑的 AI 归因与成功率、攻击配方及缺少 TLP 共享标记的 OTX。NVD keyword 命中不等于 AI 相关性；响应始终说明事实仅来自所给记录。
 
-先测基座，再按固定最多 256 条验证样本的 loss 选 checkpoint；保存并重载 adapter 后，在同一 held-out 测试子集上比较分类 accuracy/precision/recall/F1、JSON 合法率、证据字段准确率、assistant-token perplexity、生成 token 数。生成测试最多每类 100 条提示注入题及 32 条证据提取题，**不是全部测试集，也不是外部 cyber benchmark**。字段复制任务不能证明开放式推理、自主工具使用或渗透测试能力；`benign` 只代表未标注注入，不代表内容安全。中文开放式防御回答需人工审查。
+先测 NF4 基座，再按固定最多 32 条验证样本的 loss 选 checkpoint；保存并重载 adapter 后，在同一 held-out 短样本子集上比较分类 accuracy/precision/recall/F1、JSON 合法率、证据字段准确率、assistant-token perplexity、生成 token 数。生成测试最多每类 10 条提示注入题及 8 条证据提取题，**不是全部测试集，也不是外部 cyber benchmark**。字段复制任务不能证明开放式推理、自主工具使用或渗透测试能力；`benign` 只代表未标注注入，不代表内容安全。中文开放式防御回答需人工审查。
 
 ## 参考及归属
 
@@ -50,4 +54,4 @@ python3 build_notebook.py
 .venv/bin/python -m ruff check .
 ```
 
-本地 CPU 小模型验证不等同于真实 A100 全量微调。实际训练与测试必须在你的 Colab A100 会话执行。
+本地 CPU 小模型验证不等同于真实 T4 NF4 微调。实际量化加载、显存峰值及训练必须在你的 Colab T4 会话执行。
