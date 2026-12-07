@@ -1,0 +1,8 @@
+--index-url https://packagefeedproxy.microsoft.io/pypi/simple
+torch>=2.6,<3
+transformers==5.3.0
+peft==0.18.1
+accelerate==1.12.0
+jinja2>=3.1.0,<4
+nbformat>=5.10,<6
+ruff==0.14.10

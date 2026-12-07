@@ -1,0 +1,10 @@
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint.per-file-ignores]
+# Self-contained helper cells retain module docstrings and independent imports.
+"*.ipynb" = ["E402", "F811"]
+
+[tool.ruff.format]
+exclude = ["*.ipynb"]
