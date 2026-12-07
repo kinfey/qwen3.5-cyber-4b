@@ -12,6 +12,14 @@
 2. 顺序运行全部单元；授权 Google Drive 挂载。默认保存至 `MyDrive/cyber-models/qwen3.5-cyber-4b-t4-qlora-v1/`，建议预留 5 GB 持久化存储及 12 GB 临时磁盘。安装依赖若遇到已加载旧版本，重启会话后从配置单元继续。
 3. 训练后查看 `comparison.json`、`checkpoint_selection.json`、`export_report.json`；adapter 位于 `qwen3.5-cyber-4b-lora/`。默认 `EXPORT_MERGED=False`，不会把 adapter 目录称为完整模型。
 
+### Google Drive 凭据传递失败
+
+`MessageError: credential propagation was unsuccessful` 发生在 Google Drive 授权握手，不是模型或 T4 错误。默认仍保留 `USE_DRIVE=True`，使用 `drive.mount("/content/drive", force_remount=True)` 重新发起授权；失败会停止，不自动改成本地保存。
+
+在正常浏览器窗口确认 Colab 和 Google Drive 使用同一账号，允许 Google 授权弹窗，检查针对 Colab/Google 登录站点的 Cookie 限制和扩展拦截；完成授权后刷新 Notebook，重新运行配置单元。若仍失败，用新的空 Notebook 只运行 `drive.mount` 验证，并检查学校／公司账号策略或 Google 服务状态。Google 官方曾确认并修复同类平台故障：[colabtools #6254](https://github.com/googlecolab/colabtools/issues/6254)；重新挂载不能保证修复平台或账号问题。
+
+删除／更换运行时前请先下载 `/content` 中需要保留的文件；Drive 中已有 checkpoint 不会被删除。授权和挂载成功前，训练不会启动。
+
 针对 T4 16GB，使用 NF4 + double quant、**FP16**、**512 tokens**、micro-batch 1、梯度累计 16、LoRA rank 8、学习率 1e-4 和梯度 checkpointing。禁用 BF16/TF32，不安装 FLA/FlashAttention/causal-conv1d；明确使用 SDPA 和 Transformers 原生 PyTorch DeltaNet，递推内部保持 FP32 数学。原生路径较慢，实际 T4 显存、吞吐和训练效果仍需在 Colab 验证；运行后 `training_memory.json` 会记录真实训练显存峰值。
 
 默认先按任务轮询选取最多 **2048 条短样本、训练 1 epoch**，每 25 optimizer steps 验证／保存。长于 512 tokens 的记录整条丢弃并按任务报告，不截断真实回答；不宣称使用完整原始数据。`MAX_TRAIN_EXAMPLES=None` 可训练所有保留样本，但需要更多时间；改变此选项必须更改 `RUN_NAME`。

@@ -78,6 +78,21 @@ DeltaNet 递推保持 FP32 数学，避免外层 FP16 autocast 降低其内部�
 设 `MAX_TRAIN_EXAMPLES=None` 可训练所有保留下来的样本，但需要更多时间；请另改 `RUN_NAME`。
 验证最多 32 条，生成测试每标签最多 10 条加 8 条证据提取题；每 25 optimizer steps 保存并验证。
 遇到 OOM 可在新 `RUN_NAME` 下减少 `MAX_LENGTH`；变更数据／参数不能复用旧 checkpoint。
+
+### Google Drive 授权失败时
+
+保留 `USE_DRIVE=True`；挂载时使用 `force_remount=True` 重新发起授权。
+如果出现 `credential propagation was unsuccessful`：
+1. 在正常浏览器窗口打开 Colab 和 Google Drive，确认使用同一个 Google 账号。
+2. 允许 Google 授权弹窗；检查针对 Colab/Google 登录站点的 Cookie 限制及浏览器扩展拦截。
+3. 完成 Google 的授权流程，刷新 Notebook 后重新运行本配置单元。
+4. 若仍失败，在新 Colab Notebook 中仅运行 `drive.mount` 验证；账号／学校或公司策略问题需管理员处理，
+   也可能是 Google 服务问题，代码不能保证修复。
+
+Google 官方曾确认并修复同类平台故障：
+[colabtools #6254](https://github.com/googlecolab/colabtools/issues/6254)。
+需要更换运行时时，请先下载 `/content` 内需要保留的临时文件；Drive 中已有文件不会因此被删除。
+本 Notebook 不会在授权失败时偷偷切换本地保存，训练在挂载成功前不会开始。
 """)
 code("""
 import gc
@@ -139,7 +154,20 @@ set_seed(SEED)
 torch.backends.cuda.matmul.allow_tf32 = False
 if USE_DRIVE:
     from google.colab import drive
-    drive.mount("/content/drive")
+    from google.colab._message import MessageError
+    try:
+        drive.mount("/content/drive", force_remount=True)
+    except MessageError as error:
+        if "credential propagation was unsuccessful" not in str(error).casefold():
+            raise
+        raise RuntimeError(
+            "Google Drive credential propagation failed; training has not started and no local "
+            "storage fallback was used. Sign in to Colab and Drive with the same Google account, "
+            "allow the Google authorization window, check site-specific cookie restrictions, "
+            "then refresh the notebook and rerun this cell. If the same error occurs in a new "
+            "notebook containing only drive.mount, check account/admin policies or Colab service "
+            "issues: https://github.com/googlecolab/colabtools/issues/6254"
+        ) from error
     STORAGE = Path("/content/drive/MyDrive/cyber-models")
 else:
     STORAGE = Path("/content/cyber-models")
@@ -149,7 +177,7 @@ RUN_DIR.mkdir(parents=True, exist_ok=True)
 CACHE_DIR = Path("/content/cyber-data")
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-print("Persistent output:", RUN_DIR)
+print("Drive output:" if USE_DRIVE else "Temporary local output:", RUN_DIR)
 """)
 
 markdown("""

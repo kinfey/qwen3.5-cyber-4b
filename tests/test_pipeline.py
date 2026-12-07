@@ -5,6 +5,7 @@ import unittest
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import nbformat
 import torch
@@ -354,6 +355,41 @@ class MetricTests(unittest.TestCase):
 
 
 class NotebookTests(unittest.TestCase):
+    def test_drive_mount_reauthorizes_and_only_explains_credential_errors(self):
+        notebook = nbformat.read(ROOT / "qwen3_5_cyber_4b_t4.ipynb", as_version=4)
+        configuration = next(
+            cell.source
+            for cell in notebook.cells
+            if cell.cell_type == "code" and 'RUN_NAME = "' in cell.source
+        )
+        drive_branch = next(
+            statement
+            for statement in ast.parse(configuration).body
+            if isinstance(statement, ast.If) and ast.unparse(statement.test) == "USE_DRIVE"
+        )
+        mount_try = next(
+            statement for statement in drive_branch.body if isinstance(statement, ast.Try)
+        )
+        mount_code = compile(ast.Module(body=[mount_try], type_ignores=[]), "<drive-mount>", "exec")
+
+        class MessageError(Exception):
+            pass
+
+        mount = Mock()
+        environment = {"drive": SimpleNamespace(mount=mount), "MessageError": MessageError}
+        exec(mount_code, environment)
+        mount.assert_called_once_with("/content/drive", force_remount=True)
+        credential_error = MessageError("Error: credential propagation was unsuccessful")
+        mount.side_effect = credential_error
+        with self.assertRaisesRegex(RuntimeError, "no local storage fallback") as raised:
+            exec(mount_code, environment)
+        self.assertIs(raised.exception.__cause__, credential_error)
+        other_error = MessageError("Different filesystem error")
+        mount.side_effect = other_error
+        with self.assertRaises(MessageError) as raised:
+            exec(mount_code, environment)
+        self.assertIs(raised.exception, other_error)
+
     def test_t4_runtime_accepts_16gb_without_bf16(self):
         notebook = nbformat.read(ROOT / "qwen3_5_cyber_4b_t4.ipynb", as_version=4)
         configuration = next(
